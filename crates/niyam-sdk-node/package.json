@@ -1,0 +1,35 @@
+{
+  "name": "@niyam/sdk",
+  "version": "0.1.0",
+  "description": "The unified Niyam SDK: embed the centrally-governed AI action gate in your own agent code",
+  "license": "LicenseRef-Elastic-2.0",
+  "author": "Chirotpal Das",
+  "repository": "https://github.com/SarthiAI/Niyam",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "*.node"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "napi": {
+    "binaryName": "niyam-sdk",
+    "targets": [
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.0.0"
+  }
+}

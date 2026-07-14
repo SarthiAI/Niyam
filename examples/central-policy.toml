@@ -1,0 +1,12 @@
+# Example central Kavach policy, set on the control plane and pulled by nodes.
+# Default is deny: an action is refused unless a policy permits it.
+# Adjust to your real rules. The gateway names chat actions "marg.chat.<model>".
+
+[[policy]]
+name = "allow_chat"
+description = "Permit LLM chat through the gateway"
+effect = "permit"
+priority = 10
+conditions = [
+    { action = "marg.chat.*" },
+]

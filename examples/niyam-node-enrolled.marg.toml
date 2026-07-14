@@ -1,0 +1,41 @@
+# Marg config for a control-plane-enrolled node. In embed mode niyam owns the
+# listener, so [server].bind and [admin] here are ignored.
+#
+# [kavach].policy_path MUST match the node's [control_plane].policy_write_path (the
+# node writes the pulled central policy there before the gateway builds), and this
+# [storage] MUST be the SAME store the node's [control_plane.marg_storage] points at
+# (the node installs minted keys and central budgets into it). enforce mode means
+# the central policy actually gates.
+
+[server]
+bind = "127.0.0.1:8081"   # ignored in embed mode
+
+# DEV / single node.
+[storage]
+backend = "sqlite"
+path = "niyam-marg.db"
+
+# PRODUCTION: point this [storage] at the SAME Postgres the node's
+# [control_plane.marg_storage] connects to (Marg's postgres field is `dsn`). The two
+# must resolve to the same database, or the gateway will not see the keys and budgets
+# Niyam installs.
+#   [storage]
+#   backend = "postgres"
+#   dsn = "postgres://niyam:pass@db:5432/marg"
+
+[providers]
+default = "openai"
+
+[providers.openai]
+api_key = "env:OPENAI_API_KEY"
+base_url = "https://api.openai.com/v1"
+timeout_seconds = 30
+
+[admin]
+enabled = false
+
+[kavach]
+mode = "enforce"
+policy_path = "central-policy.toml"
+keypair_path = "niyam-marg.key"
+audit_export_path = "marg-audit/"

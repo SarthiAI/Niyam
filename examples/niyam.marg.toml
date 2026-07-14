@@ -1,0 +1,29 @@
+# Marg gateway config, consumed by niyam's embedded GatewayBuilder.
+# In embed mode niyam owns the listener, so [server].bind and [admin] here are
+# ignored; niyam serves Marg's router on the niyam [server].bind above.
+
+[server]
+bind = "127.0.0.1:8081"   # ignored in embed mode
+
+[storage]
+backend = "sqlite"
+path = "niyam-marg.db"
+
+[providers]
+default = "openai"
+
+[providers.openai]
+# No secret in the file: set OPENAI_API_KEY in the environment.
+api_key = "env:OPENAI_API_KEY"
+base_url = "https://api.openai.com/v1"
+timeout_seconds = 30
+
+[admin]
+enabled = false
+
+[kavach]
+# observe = permit + log every request to the shared chain (good for the first
+# walkthrough). Switch to "enforce" with a policy to actually gate.
+mode = "observe"
+keypair_path = "niyam-marg.key"
+audit_export_path = "marg-audit/"

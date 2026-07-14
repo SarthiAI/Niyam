@@ -1,0 +1,23 @@
+[package]
+name = "niyam-sdk-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Python binding for the unified Niyam SDK (module `niyam`), built on niyam-sdk-core"
+
+[lib]
+# The importable Python module is `niyam`. abi3 gives one wheel per platform for
+# every CPython >= 3.9.
+name = "niyam"
+crate-type = ["cdylib"]
+
+[dependencies]
+niyam-sdk-core = { workspace = true }
+pyo3 = { workspace = true, features = ["abi3-py39", "extension-module"] }
+
+# NOTE: this crate intentionally does NOT inherit the workspace `unsafe_code =
+# "forbid"` lint: the PyO3 attribute macros expand to `unsafe` glue. The governance
+# logic lives in niyam-sdk-core, which does forbid unsafe.

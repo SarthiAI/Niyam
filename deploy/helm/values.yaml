@@ -1,0 +1,29 @@
+# Deploy one release of Niyam. Set `profile` to control | gateway | safety | full.
+# The `gate` profile is the embedded niyam-sdk (installed into app code), not a chart.
+image:
+  repository: niyam
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+# control | gateway | safety | full
+profile: control
+
+# Mounted as /etc/niyam/config.toml. Leave empty to use the baked /etc/niyam/profiles/<profile>.toml.
+config: ""
+
+# Injected as env (tokens/keys should come from a Secret in real use).
+env:
+  OPENAI_API_KEY: ""
+
+service:
+  # 9090 for control, 8080 for data-plane profiles (auto-selected below).
+  type: ClusterIP
+
+persistence:
+  enabled: true
+  # control / gateway: 1Gi is plenty. safety / full: the state volume also holds the
+  # Drishti model cache at /var/lib/niyam/drishti-models (~1.4 GB for the two default
+  # models); use at least 4Gi. Override per profile: --set persistence.size=4Gi
+  size: 1Gi
+
+resources: {}

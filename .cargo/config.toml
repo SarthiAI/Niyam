@@ -1,0 +1,12 @@
+# Windows release binaries link the platform C runtime statically so the binary
+# drops onto any host of that arch. The Linux server binary is deliberately NOT
+# static: the ONNX runtime is dlopen'd (ADR-016), which a fully-static binary
+# cannot do, so Linux builds for the glibc-dynamic `*-linux-gnu` targets (default
+# linking, no crt-static here) and ships libonnxruntime as a sidecar. apple links
+# its platform runtime by default. The release CI installs these targets + cross
+# toolchains.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

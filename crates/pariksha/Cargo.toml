@@ -1,0 +1,41 @@
+[package]
+name = "pariksha"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pariksha: signed model and agent evaluation evidence, appended to the shared post-quantum audit chain"
+
+[dependencies]
+# The shared contract (verify-only mirror) is not needed directly; evidence is
+# built with the live Kavach primitives so it round-trips the real chain format.
+niyam-types = { workspace = true }
+
+# The trust root: hybrid ML-DSA-65 + Ed25519 signing, the audit chain evidence is
+# written into, and the AuditEntry that chain carries.
+kavach-pq   = { workspace = true }
+kavach-core = { workspace = true }
+
+# The policy source "should refuse" tests are generated from (P05).
+lipi = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+
+# Target adapters call OpenAI-compatible / Anthropic / agent HTTP endpoints.
+reqwest = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

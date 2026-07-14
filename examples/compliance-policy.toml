@@ -1,0 +1,42 @@
+# A Lipi policy source whose rules carry regulation references. Publishing it makes
+# the control plane store a per-rule regulation sidecar that Pramana (P07) reads to
+# show which controls have a policy behind them.
+#
+#   niyam ctl --server http://127.0.0.1:9090 --token <admin> policy apply examples/compliance-policy.toml
+
+[meta]
+name = "governance-baseline"
+
+[groups]
+money = ["transfer_funds", "issue_refund"]
+
+[[rule]]
+name = "ai_usage_policy"
+effect = "permit"
+actions = ["marg.chat.*"]
+regulation = ["ISO-42001:A.2.2", "NIST-AI-RMF:GOVERN"]
+
+[[rule]]
+name = "human_oversight_on_money"
+effect = "refuse"
+description = "No autonomous money movement; a human must approve."
+actions = ["@money"]
+regulation = ["ISO-42001:A.9.2", "EU-AI-Act:Art.14"]
+
+[[rule]]
+name = "audit_logging"
+effect = "permit"
+actions = ["audit.export"]
+regulation = ["ISO-42001:A.6.2.8", "EU-AI-Act:Art.12"]
+
+[[rule]]
+name = "impact_assessment"
+effect = "permit"
+actions = ["model.deploy"]
+regulation = ["ISO-42001:A.5.2", "EU-AI-Act:Art.9"]
+
+[[rule]]
+name = "data_governance"
+effect = "permit"
+actions = ["data.ingest"]
+regulation = ["EU-AI-Act:Art.10"]

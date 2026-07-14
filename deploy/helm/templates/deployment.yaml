@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: niyam-{{ .Values.profile }}
+  labels: { app: niyam, profile: "{{ .Values.profile }}" }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: niyam, profile: "{{ .Values.profile }}" }
+  template:
+    metadata:
+      labels: { app: niyam, profile: "{{ .Values.profile }}" }
+    spec:
+      containers:
+        - name: niyam
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["run", "--profile", "{{ .Values.profile }}", "--config", "{{ include "niyam.configPath" . }}"]
+          env:
+            - name: NIYAM_PROFILE
+              value: "{{ .Values.profile }}"
+            {{- range $k, $v := .Values.env }}
+            - name: {{ $k }}
+              value: "{{ $v }}"
+            {{- end }}
+          ports:
+            - containerPort: {{ include "niyam.port" . }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/niyam
+            {{- if .Values.config }}
+            - name: config
+              mountPath: /etc/niyam/config.toml
+              subPath: config.toml
+            {{- end }}
+      volumes:
+        - name: state
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim: { claimName: niyam-{{ .Values.profile }}-state }
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if .Values.config }}
+        - name: config
+          configMap: { name: niyam-{{ .Values.profile }}-config }
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: niyam-{{ .Values.profile }}
+spec:
+  type: {{ .Values.service.type }}
+  selector: { app: niyam, profile: "{{ .Values.profile }}" }
+  ports:
+    - port: {{ include "niyam.port" . }}
+      targetPort: {{ include "niyam.port" . }}
+{{- if .Values.config }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: niyam-{{ .Values.profile }}-config
+data:
+  config.toml: |-
+{{ .Values.config | indent 4 }}
+{{- end }}
+{{- if .Values.persistence.enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: niyam-{{ .Values.profile }}-state
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}
+{{- end }}

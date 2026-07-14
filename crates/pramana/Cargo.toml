@@ -1,0 +1,30 @@
+[package]
+name = "pramana"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pramana: the regulatory mapper. Signed, auditor-ready compliance bundles built from the shared audit chain and Lipi regulation refs"
+
+[dependencies]
+# The trust root: verify the Kavach-format chains evidence is drawn from, and sign
+# the compliance bundle with the control plane's issuer key.
+kavach-pq = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+tokio = { workspace = true }
+# The demo builds a real signed eval chain (P06) and bundles it (P07).
+pariksha = { workspace = true }
+
+[lints]
+workspace = true

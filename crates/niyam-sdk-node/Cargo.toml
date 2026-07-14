@@ -1,0 +1,24 @@
+[package]
+name = "niyam-sdk-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Node.js binding for the unified Niyam SDK (@niyam/sdk), built on niyam-sdk-core"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+niyam-sdk-core = { workspace = true }
+napi = { workspace = true, features = ["napi9"] }
+napi-derive = { workspace = true }
+
+[build-dependencies]
+napi-build = { workspace = true }
+
+# NOTE: like the Python binding, this crate does not inherit the workspace
+# `unsafe_code = "forbid"` lint: the napi macros expand to `unsafe` glue. The
+# governance logic lives in niyam-sdk-core, which forbids unsafe.

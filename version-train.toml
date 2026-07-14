@@ -1,0 +1,93 @@
+# Niyam version train (bill of materials).
+#
+# The tested-together set for this release line. Every profile in a Niyam
+# release runs exactly this set (ADR-005). Upgrades are deliberate, coordinated
+# events, never silent drift.
+
+[niyam]
+version = "0.1.0"
+
+# Independent pieces, consumed as pinned crates.io versions (ADR-001).
+[external.kavach]
+version = "0.1.5"
+crates = ["kavach-core", "kavach-pq", "kavach-redis"]
+# kavach-pq 0.1.5 adds PublicKeyBundle serialization + KavachKeyPair persistence,
+# used for independent center-side audit verification and durable node keys.
+# Not yet on crates.io: kavach-mcp, kavach-http (needed by Mudra, P04).
+
+[external.marg]
+version = "0.1.5"
+crates = ["marg-core", "marg-server", "marg-providers", "marg-storage"]
+# 0.1.4 added the additive embedding API: GatewayBuilder, Gateway, content-hook
+# traits, and with_audit_chain (see ADR-010 and MARG-EMBEDDING-*.md at the root).
+# 0.1.5 adds with_managed_audit_chain(Arc<ManagedAuditChain>): the host injects a
+# bounded-memory chain, Marg appends into it and runs no disk flush of its own, and
+# the host owns full-chain export (sink prefix + resident tail). Niyam's data-plane
+# audit is now bounded in memory. See MARG-BOUNDED-AUDIT-WORKORDER.md.
+
+[external.drishti]
+version = "0.1.1"
+crates = ["sarthiai-drishti-core", "sarthiai-drishti-models", "sarthiai-drishti-regex"]
+
+# The ONNX runtime Drishti's classifiers load (P10, ADR-016). Drishti's `ort`
+# (2.0.0-rc.12, ORT_API_VERSION 24) uses `load-dynamic`, so libonnxruntime is a
+# dlopen'd sidecar shipped with Niyam at ORT_DYLIB_PATH, never statically linked.
+# Pin the exact version + per-platform sha256; a newer runtime is acceptable only
+# if it still exports API version 24 (the C API is backward compatible).
+[external.onnx_runtime]
+version = "1.24.4"
+source = "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4"
+sha256_linux_x64 = "3a211fbea252c1e66290658f1b735b772056149f28321e71c308942cdb54b747"
+sha256_linux_aarch64 = "866109a9248d057671a039b9d725be4bd86888e3754140e6701ec621be9d4d7e"
+sha256_osx_arm64 = "93787795f47e1eee369182e43ed51b9e5da0878ab0346aecf4258979b8bba989"
+
+# Default content-safety classifier models (P10, ADR-017). Pinned BY REFERENCE
+# (repo URL + sha256), never vendored: the operator's deployment fetches these
+# (present-or-fetch, sha256-enforced) or points the Drishti config at a private
+# mirror / local path. Every model is a one-line operator override. PII redaction
+# needs no model (regex). These size the model-cache volume (~1.4 GB, deploy docs).
+[safety_models.prompt_injection]
+repo = "protectai/deberta-v3-base-prompt-injection-v2"   # Apache-2.0, benign=0 / injection=1
+model_url = "https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2/resolve/main/onnx/model.onnx"
+model_sha256 = "f0ea7f239f765aedbde7c9e163a7cb38a79c5b8853d3f76db5152172047b228c"
+tokenizer_url = "https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2/resolve/main/onnx/tokenizer.json"
+tokenizer_sha256 = "752fe5f0d5678ad563e1bd2ecc1ddf7a3ba7e2024d0ac1dba1a72975e26dff2f"
+
+[safety_models.output_safety]
+repo = "KoalaAI/Text-Moderation"   # softmax, 9 categories, safe class "OK"; CodeML OpenRAIL-M
+model_url = "https://huggingface.co/KoalaAI/Text-Moderation/resolve/main/onnx/model.onnx"
+model_sha256 = "fad115a8cd91eb803fb278249024fd9be85ec3566e996a19ba0c3d55f49379c5"
+tokenizer_url = "https://huggingface.co/KoalaAI/Text-Moderation/resolve/main/tokenizer.json"
+tokenizer_sha256 = "02eccb4743ef6eeb5bf1fa77bca58cf5a42094ec91852a767e3825b1617f550b"
+
+# Native crates live in this workspace (ADR-002).
+[native]
+crates = ["niyam-types", "mudra", "lipi", "pariksha", "pramana", "niyam-sdk-core"]
+# mudra: agent identity + PQ capability tokens (P04). lipi: the typed policy
+# source compiled centrally (P05). pariksha: signed model/agent eval evidence,
+# appended to the shared audit chain (P06). pramana: the regulatory mapper -
+# signed compliance bundles from the audit chain + regulation refs (P07).
+# niyam-sdk-core: the binding-agnostic embedded-gate SDK core (P08, ADR-014).
+
+# The unified SDK (P08). One shared core, one thin native binding per language.
+[sdk]
+core = "niyam-sdk-core"
+bindings = ["niyam-sdk-python", "niyam-sdk-node"]
+# Binding toolchain (opt out of the workspace unsafe-forbid lint; macro glue).
+pyo3 = "0.29"          # abi3-py39, one wheel per platform, built with maturin
+napi = "3"             # napi-derive 3, napi-build 2; built with @napi-rs/cli
+
+# Deployment profiles (P09): compositions of the one binary, selected with
+# `niyam run --profile <name>`. `gate` is the embedded SDK, not a binary run.
+[profiles]
+control = "central brain: policy, keys, issuer, audit aggregation, console"
+gateway = "LLM traffic gateway (Marg) + Kavach gate (enforce) + PQ audit"
+safety  = "gateway + Drishti content safety (PII / injection / output)"
+full    = "safety + the Marg admin router mounted"
+gate    = "the embedded action gate = niyam-sdk (Python / Node)"
+
+[coherence]
+# The Kavach line Niyam pins must equal the Kavach line Marg embeds so Cargo
+# resolves a single copy of the trust root. Verify on every dependency bump with
+# scripts/check-coherence.sh (a release gate in .github/workflows/release.yml).
+kavach_line = "0.1.x"

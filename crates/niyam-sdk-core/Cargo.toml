@@ -1,0 +1,31 @@
+[package]
+name = "niyam-sdk-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Niyam SDK core: the binding-agnostic embedded governance client (native gate, own PQ audit chain, central enrollment) that every language binding wraps"
+
+[dependencies]
+# The tool-dispatch gate primitive (verify capability token -> scope -> Kavach
+# policy -> audit) that the SDK wraps at the tool boundary.
+mudra = { workspace = true }
+# The shared trust root: hybrid ML-DSA-65 + Ed25519 and the one audit chain the
+# embedded gate signs every decision into, re-verified centrally.
+kavach-pq = { workspace = true }
+kavach-core = { workspace = true }
+
+# Enrollment / policy pull / audit push against the control plane.
+reqwest = { workspace = true }
+tokio = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

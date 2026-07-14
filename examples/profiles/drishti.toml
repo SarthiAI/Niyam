@@ -1,0 +1,70 @@
+# Drishti safety config for the `safety` and `full` profiles. All three content
+# boundaries run: prompt-injection (ONNX), PII redaction (regex, no model), and
+# output-safety (ONNX). A check is enabled exactly when its section is present.
+#
+# Models are pinned BY REFERENCE (repo URL + sha256), never vendored (ADR-017).
+# On first start Drishti fetches any missing artifact into `cache_dir`, verifies
+# its sha256 strictly, and refuses a tampered or drifted file. Pre-provision the
+# cache with `scripts/provision-models.sh` (recommended) or let this fetch on
+# boot. The ONNX runtime (libonnxruntime) is a dlopen'd sidecar shipped with
+# Niyam at ORT_DYLIB_PATH (ADR-016), not configured here.
+#
+# To use your own model, a private mirror (air-gapped), or a local file: change
+# the `source`/`location`/`sha256` of any artifact below. Set source = "local"
+# and a filesystem path for pre-placed files; the sha256 still applies.
+
+# Where fetched model artifacts are cached. Size this volume for ~1.4 GB with the
+# default models (see deploy/README.md, "Model cache").
+cache_dir = "/var/lib/niyam/drishti-models"
+
+# ── Prompt-injection classifier (request boundary) ───────────────────────────
+# protectai/deberta-v3-base-prompt-injection-v2 (Apache-2.0). Binary classifier,
+# benign = 0 / injection = 1. Niyam rejects the request (422) when the injection
+# score crosses safety.injection_threshold in the niyam config.
+[prompt]
+max_tokens = 512
+positive_label = 1
+
+[prompt.model]
+id = "protectai-deberta-v3-prompt-injection-v2"
+
+[prompt.model.model]
+source = "remote"
+location = "https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2/resolve/main/onnx/model.onnx"
+sha256 = "f0ea7f239f765aedbde7c9e163a7cb38a79c5b8853d3f76db5152172047b228c"
+
+[prompt.model.tokenizer]
+source = "remote"
+location = "https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2/resolve/main/onnx/tokenizer.json"
+sha256 = "752fe5f0d5678ad563e1bd2ecc1ddf7a3ba7e2024d0ac1dba1a72975e26dff2f"
+
+# ── PII redaction (request boundary, regex, no model) ────────────────────────
+[pii]
+regex_enabled = true
+
+[pii.redaction]
+default = "mask"
+
+# ── Output-safety classifier (response boundary) ─────────────────────────────
+# KoalaAI/Text-Moderation. Single-label softmax over 9 categories; "OK" is the
+# safe class and never triggers a failure. Niyam rejects the model's response
+# (422) when the verdict fails. Categories are listed in the model's logit order.
+[output]
+categories = ["H", "H2", "HR", "OK", "S", "S3", "SH", "V", "V2"]
+multi_label = false
+safe_category = "OK"
+threshold = 0.5
+max_tokens = 512
+
+[output.model]
+id = "koalaai-text-moderation"
+
+[output.model.model]
+source = "remote"
+location = "https://huggingface.co/KoalaAI/Text-Moderation/resolve/main/onnx/model.onnx"
+sha256 = "fad115a8cd91eb803fb278249024fd9be85ec3566e996a19ba0c3d55f49379c5"
+
+[output.model.tokenizer]
+source = "remote"
+location = "https://huggingface.co/KoalaAI/Text-Moderation/resolve/main/tokenizer.json"
+sha256 = "02eccb4743ef6eeb5bf1fa77bca58cf5a42094ec91852a767e3825b1617f550b"

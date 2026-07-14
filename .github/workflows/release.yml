@@ -1,0 +1,137 @@
+name: release
+
+# Build the one tested-together release: the mode-selected `niyam` binary for every
+# OS/arch, plus the unified SDK (Python wheel + Node addon). The Linux server binary
+# is glibc-dynamic, not fully-static musl (ADR-016: the ONNX runtime is dlopen'd, so
+# a static binary cannot load it); the safety classifiers need libonnxruntime, which
+# the operator fetches with the bundled provision-models.sh. The version-coherence
+# gate runs first; nothing ships if the Kavach trust root is split. Every artifact in
+# a release comes from this single run (ADR-005).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  SQLX_OFFLINE: "true"
+
+jobs:
+  coherence:
+    name: version-coherence gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assert a single Kavach trust root
+        run: bash scripts/check-coherence.sh Cargo.lock
+
+  binary:
+    name: niyam ${{ matrix.target }}
+    needs: coherence
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14,      target: aarch64-apple-darwin,        cross: false }
+          - { os: macos-13,      target: x86_64-apple-darwin,         cross: false }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu,    cross: false }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu,   cross: true  }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,     cross: false }
+          - { os: windows-latest, target: aarch64-pc-windows-msvc,    cross: true  }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Linux cross toolchain
+        if: contains(matrix.target, 'linux') && matrix.cross == true
+        run: cargo install cross --locked
+      - name: Build (native)
+        if: matrix.cross == false
+        run: cargo build -p niyam --release --target ${{ matrix.target }}
+      - name: Build (cross)
+        if: matrix.cross == true
+        run: cross build -p niyam --release --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/niyam"
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          out="niyam-${{ matrix.target }}"
+          mkdir -p "dist/$out"
+          cp "$bin" "dist/$out/"
+          cp version-train.toml "dist/$out/"
+          cp -r examples/profiles "dist/$out/profiles"
+          cp scripts/provision-models.sh "dist/$out/"
+          printf '%s\n' \
+            'The safety and full profiles run ONNX classifiers that need libonnxruntime at' \
+            'run time (ADR-016); this binary does not bundle it. Provision runtime + models:' \
+            '  NIYAM_BIN=./niyam ./provision-models.sh --config profiles/safety.toml' \
+            'then export the printed ORT_DYLIB_PATH before ./niyam run.' \
+            'The control and gateway profiles need none of this. Pins: niyam bom.' \
+            > "dist/$out/SAFETY.txt"
+          (cd dist && tar czf "$out.tar.gz" "$out")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: niyam-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  python-sdk:
+    name: python wheel ${{ matrix.target }}
+    needs: coherence
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14,       target: aarch64-apple-darwin }
+          - { os: macos-13,       target: x86_64-apple-darwin }
+          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-latest,  target: aarch64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release -m crates/niyam-sdk-python/Cargo.toml --out dist -i python3.9
+          target: ${{ matrix.target }}
+          manylinux: auto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: niyam-wheel-${{ matrix.target }}
+          path: dist/*.whl
+
+  node-sdk:
+    name: node addon ${{ matrix.target }}
+    needs: coherence
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14,       target: aarch64-apple-darwin }
+          - { os: macos-13,       target: x86_64-apple-darwin }
+          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build addon
+        working-directory: crates/niyam-sdk-node
+        run: |
+          npm install
+          npm run build -- --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: niyam-node-${{ matrix.target }}
+          path: crates/niyam-sdk-node/*.node
+
+  # A published release is the union of the jobs above: one binary per OS/arch, the
+  # Python wheels, and the Node addons, all from this single coherent run.

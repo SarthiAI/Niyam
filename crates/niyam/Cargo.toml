@@ -1,0 +1,68 @@
+[package]
+name = "niyam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Niyam: the self-hosted AI governance platform (single mode-selected binary)"
+
+[[bin]]
+name = "niyam"
+path = "src/main.rs"
+
+[dependencies]
+niyam-types = { workspace = true }
+# Agent identity + PQ capability tokens (P04). The control plane is the issuer.
+mudra = { workspace = true }
+# One typed policy source, compiled centrally (P05).
+lipi = { workspace = true }
+# Signed model/agent eval evidence (P06). The CLI runs suites; the control plane
+# re-verifies and stores the signed evidence bundles.
+pariksha = { workspace = true }
+# Regulatory mapper (P07). The control plane builds + signs compliance bundles from
+# the policy regulation sidecar and the signed eval evidence.
+pramana = { workspace = true }
+
+# Trust root + audit chain (the shared chain is built here and injected into Marg).
+kavach-core  = { workspace = true }
+kavach-pq    = { workspace = true }
+kavach-redis = { workspace = true }
+
+# Gateway plane, embedded in-process via Marg 0.1.4's GatewayBuilder.
+marg-core      = { workspace = true }
+marg-server    = { workspace = true }
+marg-providers = { workspace = true }
+marg-storage   = { workspace = true }
+
+# Safety plane. Niyam calls drishti-core directly and runs its own serving.
+sarthiai-drishti-core   = { workspace = true }
+sarthiai-drishti-models = { workspace = true }
+sarthiai-drishti-regex  = { workspace = true }
+
+# Runtime + config + the merged listener.
+tokio = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# Control plane (P02): HTTP client for enrollment/CLI, token hashing, ids, time.
+reqwest = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+
+# Control plane UI (P03): the console is embedded and served from the same binary.
+rust-embed = { workspace = true }
+mime_guess = { workspace = true }
+
+[lints]
+workspace = true

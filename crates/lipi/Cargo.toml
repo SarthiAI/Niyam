@@ -1,0 +1,25 @@
+[package]
+name = "lipi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Lipi: one typed policy source, typechecked and compiled to the Kavach policy artifact plus Marg blocks"
+
+[dependencies]
+# The compile target: the shared Kavach policy artifact and Principal contract.
+niyam-types = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+
+[lints]
+workspace = true

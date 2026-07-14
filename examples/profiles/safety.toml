@@ -1,0 +1,33 @@
+# Profile: safety  -  gateway + Drishti content safety (the data boundary).
+# All three boundaries enforced: call (Marg), data (Drishti), action (Kavach gate).
+#
+#   niyam run --profile safety --config safety.toml
+profile = "safety"
+
+[server]
+bind = "0.0.0.0:8080"
+
+[gateway]
+marg_config_path = "node.marg.toml"
+
+[safety]
+drishti_config_path = "drishti.toml"
+# The default prompt-injection model (ProtectAI deberta-v3) is deliberately
+# fail-closed at 0.5 and can be aggressive on imperative/structured prompts.
+# Raise toward 0.8-0.9 if legitimate traffic is being blocked; the pre-hook checks
+# injection before PII redaction, so an over-tight threshold blocks PII requests too.
+injection_threshold = 0.5
+redact_pii = true
+
+[audit]
+hybrid = true
+export_path = "/var/lib/niyam/audit/chain.jsonl"
+keypair_path = "/var/lib/niyam/node-audit.key"
+
+[control_plane]
+server = "http://niyam-control:9090"
+enrollment_token = "CHANGE_ME_enrollment_token"
+node_name = "safety-1"
+policy_write_path = "/var/lib/niyam/central-policy.toml"
+marg_sqlite_path = "/var/lib/niyam/niyam-marg.db"
+push_interval_seconds = 30

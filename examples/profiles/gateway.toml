@@ -1,0 +1,24 @@
+# Profile: gateway  -  LLM traffic gateway (Marg) + Kavach gate (enforce) + PQ audit.
+# The call boundary. Safety off. Enrolls to the control plane and pulls policy.
+#
+#   niyam run --profile gateway --config gateway.toml
+profile = "gateway"
+
+[server]
+bind = "0.0.0.0:8080"
+
+[gateway]
+marg_config_path = "node.marg.toml"
+
+[audit]
+hybrid = true
+export_path = "/var/lib/niyam/audit/chain.jsonl"
+keypair_path = "/var/lib/niyam/node-audit.key"
+
+[control_plane]
+server = "http://niyam-control:9090"
+enrollment_token = "CHANGE_ME_enrollment_token"
+node_name = "gateway-1"
+policy_write_path = "/var/lib/niyam/central-policy.toml"
+marg_sqlite_path = "/var/lib/niyam/niyam-marg.db"
+push_interval_seconds = 30

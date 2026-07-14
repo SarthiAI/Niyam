@@ -1,0 +1,12 @@
+# Niyam control-plane config. The central brain: holds policy, mints keys,
+# registers nodes, aggregates and independently verifies audit.
+mode = "control-plane"
+
+[control]
+bind = "127.0.0.1:9090"
+store_path = "control-state.json"
+# CHANGE these before any real use. If admin_token is omitted, one is generated
+# and printed to stdout on first boot. The admin_token gates the CLI/UI; the
+# enrollment_token is the bootstrap secret nodes present to enroll.
+admin_token = "CHANGE_ME_admin_token"
+enrollment_token = "CHANGE_ME_enrollment_token"

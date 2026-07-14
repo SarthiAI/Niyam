@@ -1,0 +1,36 @@
+[package]
+name = "mudra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Mudra: agent identity (DIDs) and post-quantum capability tokens, gated at the tool-dispatch boundary"
+
+[dependencies]
+# The Principal contract Mudra produces for agents.
+niyam-types = { workspace = true }
+
+# The shared trust root: hybrid ML-DSA-65 + Ed25519 signing/verifying (tokens),
+# and the one audit chain the guard writes every decision into.
+kavach-pq = { workspace = true }
+# The deterministic policy gate the guard runs before a tool executes.
+kavach-core = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+# base58btc (multibase 'z') for did:key.
+bs58 = { workspace = true }
+# SHA-256 for proof-of-possession request-body binding (ADR-018).
+sha2 = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

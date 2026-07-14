@@ -1,0 +1,90 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/niyam-types",
+    "crates/mudra",
+    "crates/lipi",
+    "crates/pariksha",
+    "crates/pramana",
+    "crates/niyam",
+    "crates/niyam-sdk-core",
+    "crates/niyam-sdk-python",
+    "crates/niyam-sdk-node",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "LicenseRef-Elastic-2.0"
+authors = ["Chirotpal Das"]
+repository = "https://github.com/SarthiAI/Niyam"
+
+[workspace.dependencies]
+# ── Native pieces ────────────────────────────────────────────────────────────
+niyam-types = { path = "crates/niyam-types" }
+mudra       = { path = "crates/mudra" }
+lipi        = { path = "crates/lipi" }
+pariksha    = { path = "crates/pariksha" }
+pramana     = { path = "crates/pramana" }
+# The unified SDK: one binding-agnostic core, thin native bindings per language
+# (Python via PyO3, Node via napi). The only non-binary consumption path (ADR-008).
+niyam-sdk-core = { path = "crates/niyam-sdk-core" }
+
+# ── Independent pieces, pinned from crates.io (ADR-001, ADR-005) ──────────────
+# The Kavach line Niyam pins MUST equal the Kavach line Marg embeds, so Cargo
+# unifies to a single copy of the trust root (version coherence invariant).
+kavach-core  = "0.1.4"
+kavach-pq    = "0.1.5"
+kavach-redis = "0.1.4"
+
+marg-core      = "0.1.5"
+marg-server    = "0.1.5"
+marg-providers = "0.1.5"
+marg-storage   = "0.1.5"
+
+sarthiai-drishti-core   = "0.1.1"
+sarthiai-drishti-models = "0.1.1"
+sarthiai-drishti-regex  = "0.1.1"
+
+# ── Shared third-party ───────────────────────────────────────────────────────
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# axum and bytes are pinned to the same lines Marg embeds so the Router and Bytes
+# types are identical across the Marg<->Niyam boundary (see invariants).
+axum = "0.7"
+bytes = "1"
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde", "clock", "std"] }
+# Embed the compiled console into the control-plane binary (ADR-004). debug-embed
+# so a debug build behaves like release: assets live inside the binary, not on disk.
+rust-embed = { version = "8", features = ["debug-embed"] }
+mime_guess = "2"
+# base58btc encoding for did:key (Mudra agent identities).
+bs58 = "0.5"
+
+# ── SDK language bindings (P08) ───────────────────────────────────────────────
+# One binding module per language over niyam-sdk-core. The binding crates opt out
+# of the workspace `unsafe_code = "forbid"` lint (the macros emit unsafe glue).
+pyo3        = "0.29"
+napi        = { version = "3", default-features = false }
+napi-derive = "3"
+napi-build  = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,51 @@
+# A data-plane node that enrolls to a control plane, pulls and enforces the
+# central policy, installs control-plane-minted keys, and pushes its audit back.
+mode = "data-plane"
+
+[server]
+bind = "0.0.0.0:8080"
+
+[gateway]
+enabled = true
+marg_config_path = "niyam-node-enrolled.marg.toml"
+
+[safety]
+enabled = false
+
+[audit]
+hybrid = true
+export_path = "audit/niyam-chain.jsonl"
+# Persistent signing identity: the node keeps one key across restarts, and its
+# public half is pinned by the control plane for independent verification.
+keypair_path = "node-audit.key"
+
+[control_plane]
+server = "http://127.0.0.1:9090"
+enrollment_token = "CHANGE_ME_enrollment_token"   # must match the control plane
+node_name = "node-1"
+# MUST equal marg's [kavach].policy_path below.
+policy_write_path = "central-policy.toml"
+# Optional: where to write the central Marg config (budgets + sanctioned routes)
+# the node pulls, for transparency. The enforceable parts are applied to the Marg
+# store (budgets) and enforced via the Kavach policy (model gating); this file is
+# the human-readable record of what the centre distributed.
+marg_config_write_path = "central-marg.toml"
+push_interval_seconds = 30
+
+# The node's Marg store: where control-plane-minted keys are installed and central
+# budgets applied. It MUST be the SAME store the gateway uses (marg.toml [storage]).
+#
+# PRODUCTION: use Postgres. SQLite is single-file and single-node; it does not scale
+# and should not back a production gateway.
+[control_plane.marg_storage]
+backend = "postgres"
+# Keep the password out of the config: env:VAR is read from the environment.
+url = "env:NIYAM_MARG_DATABASE_URL"   # e.g. postgres://niyam:pass@db:5432/marg
+max_connections = 10
+min_connections = 1
+
+# DEV / single node only: a SQLite file instead of the block above.
+#   [control_plane.marg_storage]
+#   backend = "sqlite"
+#   path = "niyam-marg.db"
+# (The legacy `marg_sqlite_path = "niyam-marg.db"` shorthand still works too.)

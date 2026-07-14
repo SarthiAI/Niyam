@@ -1,0 +1,14 @@
+# Profile: control  -  the central brain, one per enterprise.
+# Holds policy, keys, the capability-token issuer, and aggregates + independently
+# verifies every node's audit. Serves the embedded console + admin API.
+#
+#   niyam run --profile control --config control.toml
+profile = "control"
+
+[control]
+bind = "0.0.0.0:9090"
+store_path = "/var/lib/niyam/control-state.json"
+issuer_keypair_path = "/var/lib/niyam/issuer-keypair.bin"
+# CHANGE these before any real use (or inject via env and omit here).
+admin_token = "CHANGE_ME_admin_token"
+enrollment_token = "CHANGE_ME_enrollment_token"

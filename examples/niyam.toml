@@ -1,0 +1,27 @@
+# Niyam data-plane config. One file turns the planes on.
+mode = "data-plane"
+
+[server]
+# The single listener the niyam binary serves everything on. Point your app's
+# OpenAI base_url at http://<this>/v1 .
+bind = "0.0.0.0:8080"
+
+[gateway]
+enabled = true
+marg_config_path = "niyam.marg.toml"
+# admin_mount = "/admin"   # optionally expose Marg's admin router here
+
+[safety]
+# Off in this minimal example. The `safety` / `full` profiles turn all three legs on
+# (prompt-injection + PII + output-safety) using profiles/drishti.toml. To enable here:
+#   enabled = true
+#   drishti_config_path = "profiles/drishti.toml"
+#   injection_threshold = 0.5
+#   redact_pii = true
+# The ONNX runtime + models are provisioned with scripts/provision-models.sh (bare
+# metal) or bundled in the container image (see deploy/README.md, "Model cache").
+enabled = false
+
+[audit]
+hybrid = true
+export_path = "audit/niyam-chain.jsonl"

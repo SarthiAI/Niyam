@@ -1,0 +1,37 @@
+# One control plane + one data-plane node (full profile), enrolled and governed.
+# The image is the same for both; only the profile + config differ.
+#   docker compose up
+# Then point an app's OpenAI base_url at http://localhost:8080/v1 with a minted key.
+services:
+  niyam-control:
+    image: niyam:latest
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    command: ["run", "--profile", "control", "--config", "/etc/niyam/profiles/control.toml"]
+    environment:
+      - NIYAM_PROFILE=control
+    volumes:
+      - control-state:/var/lib/niyam
+    ports:
+      - "9090:9090"   # console + admin API
+
+  niyam-node:
+    image: niyam:latest
+    command: ["run", "--profile", "full", "--config", "/etc/niyam/profiles/full.toml"]
+    environment:
+      - NIYAM_PROFILE=full
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-sk-placeholder}
+    volumes:
+      # Holds node state AND the Drishti model cache (/var/lib/niyam/drishti-models).
+      # The image bundles libonnxruntime; on first start the full profile fetches the
+      # ~1.4 GB of safety models into this volume (sha256-verified) before serving.
+      # Pre-warm instead with: docker compose run --rm niyam-node safety provision
+      #   --config /etc/niyam/profiles/full.toml
+      - node-state:/var/lib/niyam
+    ports:
+      - "8080:8080"   # governed gateway listener
+    depends_on:
+      - niyam-control
+
+volumes:
+  control-state:
+  node-state:
