@@ -1,0 +1,21 @@
+# Profile: safety-server  -  Niyam AS the shared content-safety service.
+# Runs the SAME embedded Drishti engine a gateway runs in-process, but serves it
+# over HTTP so a fleet of CPU gateways (each `[safety] mode = "remote"`) offload
+# the expensive model checks to this one box. Put this on a GPU instance and set
+# `execution_provider = "cuda"` in the Drishti config (build with --features gpu)
+# to run the models on-device. Same `niyam` binary as every other role.
+#
+#   niyam run --profile safety-server --config safety-server.toml
+profile = "safety-server"
+
+[safety_server]
+bind = "0.0.0.0:8443"
+# The models to load - the very same Drishti config a safety/full gateway uses.
+# Its `execution_provider` decides CPU (default) or GPU.
+drishti_config_path = "drishti.toml"
+# Bearer token every gateway must present. env:VAR keeps the secret out of the file.
+auth_token = "env:DRISHTI_TOKEN"
+# This server's model-set id. A gateway that pins a different set gets 409, which
+# the gateway turns into a fail-closed block - so a model-version change here can
+# never silently alter decisions in the fleet.
+model_set = "prod-2026-07"

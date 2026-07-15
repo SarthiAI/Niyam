@@ -1,0 +1,14 @@
+# Safety node on Civo K3s: gateway + all three Drishti boundaries (prompt-injection
+# ONNX, PII regex, output-safety ONNX). The state volume also holds the ~1.4 GB model
+# cache, so size it >= 4Gi. First start fetches + sha256-verifies the models (~2 min);
+# the startupProbe window covers it. Supply config via --set-file config=<safety.toml>.
+profile: safety
+replicaCount: 1
+service:
+  type: ClusterIP
+persistence:
+  enabled: true
+  size: 6Gi
+resources:
+  requests: { cpu: "2", memory: "2Gi" }
+  limits: { cpu: "4", memory: "4Gi" }

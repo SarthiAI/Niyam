@@ -16,17 +16,29 @@ fn default_bind() -> String {
 fn default_control_bind() -> String {
     "127.0.0.1:9090".to_string()
 }
+fn default_safety_server_bind() -> String {
+    "0.0.0.0:8443".to_string()
+}
 fn default_true() -> bool {
     true
 }
 fn default_injection_threshold() -> f32 {
     0.5
 }
+fn default_connect_timeout() -> u64 {
+    2
+}
+fn default_request_timeout() -> u64 {
+    10
+}
 fn default_audit_export() -> String {
     "audit/niyam-chain.jsonl".to_string()
 }
 fn default_store_path() -> String {
-    "control-state.json".to_string()
+    "control-state.db".to_string()
+}
+fn default_store_backend() -> String {
+    "sqlite".to_string()
 }
 fn default_push_interval() -> u64 {
     30
@@ -45,6 +57,11 @@ pub enum Profile {
     Safety,
     /// Everything Safety has, plus the Marg admin router mounted for full local ops.
     Full,
+    /// A shared content-safety service: runs the SAME embedded Drishti engine but
+    /// serves it over HTTP (`mode = "safety-server"`), so many CPU gateways in
+    /// `[safety] mode = "remote"` offload safety to one box (ideally a GPU). No
+    /// external server, no third-party image - just `niyam` on both ends.
+    SafetyServer,
 }
 
 impl Profile {
@@ -54,11 +71,12 @@ impl Profile {
             "gateway" => Ok(Self::Gateway),
             "safety" => Ok(Self::Safety),
             "full" => Ok(Self::Full),
+            "safety-server" | "safety_server" => Ok(Self::SafetyServer),
             "gate" => anyhow::bail!(
                 "the 'gate' profile is the embedded niyam-sdk (Python: `pip install niyam`, Node: `@niyam/sdk`), not a binary run"
             ),
             other => anyhow::bail!(
-                "unknown profile '{other}' (expected: control, gateway, safety, full; gate = the SDK)"
+                "unknown profile '{other}' (expected: control, gateway, safety, full, safety-server; gate = the SDK)"
             ),
         }
     }
@@ -69,6 +87,7 @@ impl Profile {
             Self::Gateway => "gateway",
             Self::Safety => "safety",
             Self::Full => "full",
+            Self::SafetyServer => "safety-server",
         }
     }
 }
@@ -94,6 +113,119 @@ pub struct NiyamConfig {
     /// Present when mode = "control-plane".
     #[serde(default)]
     pub control: Option<ControlConfig>,
+    /// Present when mode = "safety-server": Niyam runs as a shared safety service.
+    #[serde(default)]
+    pub safety_server: Option<SafetyServerConfig>,
+    /// The ONE Postgres this Niyam shares (ADR-025). Configure it once; every
+    /// component that needs Postgres (the control store, the node Marg store, ...)
+    /// draws from here. Never a per-component Postgres.
+    #[serde(default)]
+    pub postgres: Option<PostgresConfig>,
+}
+
+/// The single shared Postgres (ADR-025). Set once at the top level; components pick
+/// the `postgres` backend and use this connection, never their own.
+#[derive(Debug, Deserialize, Clone)]
+pub struct PostgresConfig {
+    /// Connection DSN. `env:VAR` reads it from the environment so no secret sits in
+    /// the config file (e.g. `env:NIYAM_POSTGRES_URL`).
+    pub url: String,
+    #[serde(default = "default_pg_max")]
+    pub max_connections: u32,
+    #[serde(default = "default_pg_min")]
+    pub min_connections: u32,
+}
+impl PostgresConfig {
+    pub fn resolved_url(&self) -> anyhow::Result<String> {
+        expand_env(&self.url)
+    }
+}
+
+/// The resolved shared Postgres connection.
+#[derive(Debug, Clone)]
+pub struct ResolvedPostgres {
+    pub url: String,
+    pub max_connections: u32,
+    pub min_connections: u32,
+}
+
+/// The resolved control-plane store: SQLite at a path, or the shared Postgres.
+#[derive(Debug, Clone)]
+pub enum ResolvedControlStore {
+    Sqlite { path: String },
+    Postgres { url: String, max_connections: u32, min_connections: u32 },
+}
+
+impl NiyamConfig {
+    /// Resolve the shared Postgres, failing closed if a component asked for the
+    /// "postgres" backend but no `[postgres]` block is configured (ADR-025).
+    pub fn resolved_postgres(&self) -> anyhow::Result<ResolvedPostgres> {
+        let p = self.postgres.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "a component is set to the \"postgres\" backend but there is no [postgres] block; \
+                 configure Postgres ONCE at the top level and every component shares it (ADR-025)"
+            )
+        })?;
+        Ok(ResolvedPostgres {
+            url: p.resolved_url()?,
+            max_connections: p.max_connections,
+            min_connections: p.min_connections,
+        })
+    }
+
+    /// Resolve the control-plane store backend (ADR-025). SQLite (default) writes to
+    /// a file; Postgres draws from the shared `[postgres]`.
+    pub fn resolved_control_store(&self) -> anyhow::Result<ResolvedControlStore> {
+        let c = self
+            .control
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("mode = \"control-plane\" requires a [control] section"))?;
+        match c.store_backend.trim().to_ascii_lowercase().as_str() {
+            "sqlite" => Ok(ResolvedControlStore::Sqlite { path: c.store_path.clone() }),
+            "postgres" | "postgresql" | "pg" => {
+                let pg = self.resolved_postgres()?;
+                Ok(ResolvedControlStore::Postgres {
+                    url: pg.url,
+                    max_connections: pg.max_connections,
+                    min_connections: pg.min_connections,
+                })
+            }
+            other => anyhow::bail!(
+                "unknown control.store_backend '{other}' (expected \"sqlite\" or \"postgres\")"
+            ),
+        }
+    }
+}
+
+/// Niyam-as-a-safety-service (`mode = "safety-server"`). Runs the embedded Drishti
+/// engine and serves the same wire contract a remote-mode gateway's client speaks,
+/// so a fleet of CPU gateways can offload safety to one box (GPU when built with
+/// `--features gpu` + `execution_provider` set in the Drishti config).
+#[derive(Debug, Deserialize, Clone)]
+pub struct SafetyServerConfig {
+    #[serde(default = "default_safety_server_bind")]
+    pub bind: String,
+    /// Path to the Drishti config TOML naming the models to load (same file a
+    /// safety/full gateway uses). Its `execution_provider` picks CPU or GPU.
+    pub drishti_config_path: String,
+    /// Bearer token every check call must present. `env:VAR` reads it from the
+    /// environment. Unset means no auth (dev / behind a trusted mesh only).
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    /// This server's model-set id. When set, a client that pins a different set
+    /// gets 409 (which the client turns into a fail-closed `Unavailable`), so a
+    /// server on a different model version can never silently change decisions.
+    #[serde(default)]
+    pub model_set: Option<String>,
+}
+impl SafetyServerConfig {
+    /// Resolve the bearer token, expanding an `env:VAR` reference.
+    pub fn resolved_auth_token(&self) -> anyhow::Result<Option<String>> {
+        match &self.auth_token {
+            Some(raw) => Ok(Some(expand_env(raw)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,24 +248,93 @@ pub struct GatewayConfig {
     pub admin_mount: Option<String>,
 }
 
+/// Where the content-safety inference runs. `Embedded` loads the Drishti ONNX
+/// models in-process (the shipped default, CPU unless the Drishti config selects
+/// a GPU provider). `Remote` calls a shared `drishti-server` over authenticated
+/// TLS JSON so the models live on a GPU box or a dedicated safety service. Both
+/// enforce the same three decisions; only the location of inference differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SafetyMode {
+    #[default]
+    Embedded,
+    Remote,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SafetyConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Backend selection. Defaults to `embedded` (today's behaviour).
+    #[serde(default)]
+    pub mode: SafetyMode,
+    /// Embedded mode: path to the Drishti config TOML naming the models to load.
     #[serde(default)]
     pub drishti_config_path: Option<String>,
     #[serde(default = "default_injection_threshold")]
     pub injection_threshold: f32,
     #[serde(default = "default_true")]
     pub redact_pii: bool,
+
+    // ── Remote mode (mode = "remote") ────────────────────────────────────────
+    /// Base URL of the `drishti-server`, e.g. `https://drishti.internal:8443`.
+    #[serde(default)]
+    pub service_url: Option<String>,
+    /// Bearer token presented on every check. `env:VAR` reads it from the
+    /// environment so a secret never sits in the config file.
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    /// The model-set id this node pins. When set, the server returns 409 (a
+    /// fail-closed `Unavailable`) if it serves a different set, so a server on a
+    /// different model version cannot silently change decisions.
+    #[serde(default)]
+    pub model_set: Option<String>,
+    /// Fail CLOSED (block, 422) when the remote safety backend is unreachable,
+    /// times out, answers non-2xx, or serves the wrong model set. Default true:
+    /// an ungoverned call never passes because safety was unavailable. Set false
+    /// only to deliberately fail open (traffic continues on a safety outage).
+    #[serde(default = "default_true")]
+    pub fail_closed: bool,
+    /// TCP connect timeout to the safety service, seconds. Default 2.
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout_secs: u64,
+    /// Total per-request timeout to the safety service, seconds. Default 10.
+    #[serde(default = "default_request_timeout")]
+    pub request_timeout_secs: u64,
+    /// Path to a PEM CA certificate to trust, for a service presenting a private
+    /// or self-signed certificate inside the tenant. Unset uses the system roots.
+    #[serde(default)]
+    pub tls_ca_pem_path: Option<String>,
+    /// Accept any server certificate. In-tenant convenience for self-signed
+    /// setups only; prefer `tls_ca_pem_path` in production.
+    #[serde(default)]
+    pub danger_accept_invalid_certs: bool,
 }
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: SafetyMode::Embedded,
             drishti_config_path: None,
             injection_threshold: default_injection_threshold(),
             redact_pii: true,
+            service_url: None,
+            auth_token: None,
+            model_set: None,
+            fail_closed: true,
+            connect_timeout_secs: default_connect_timeout(),
+            request_timeout_secs: default_request_timeout(),
+            tls_ca_pem_path: None,
+            danger_accept_invalid_certs: false,
+        }
+    }
+}
+impl SafetyConfig {
+    /// Resolve the remote bearer token, expanding an `env:VAR` reference.
+    pub fn resolved_auth_token(&self) -> anyhow::Result<Option<String>> {
+        match &self.auth_token {
+            Some(raw) => Ok(Some(expand_env(raw)?)),
+            None => Ok(None),
         }
     }
 }
@@ -177,6 +378,11 @@ pub struct ControlPlaneClientConfig {
     /// `marg_sqlite_path` string is still honored (it means a SQLite store at that path).
     #[serde(default)]
     pub marg_storage: Option<MargStorageConfig>,
+    /// Marg store backend (ADR-025): `"sqlite"` (dev; needs `marg_sqlite_path`) or
+    /// `"postgres"` (production; draws from the shared `[postgres]`, NOT a per-node
+    /// connection). Preferred over `marg_storage`. Defaults to sqlite.
+    #[serde(default)]
+    pub marg_backend: Option<String>,
     /// Legacy shorthand for a SQLite store at this path. Superseded by `marg_storage`.
     #[serde(default)]
     pub marg_sqlite_path: Option<String>,
@@ -199,15 +405,9 @@ pub struct MargStorageConfig {
     /// SQLite: the database file path (must equal marg.toml `[storage].path`).
     #[serde(default)]
     pub path: Option<String>,
-    /// Postgres: the connection DSN. To keep secrets out of the config, an `env:VAR`
-    /// value is read from that environment variable at startup (e.g. `env:DATABASE_URL`).
-    #[serde(default)]
-    pub url: Option<String>,
-    /// Postgres pool bounds.
-    #[serde(default = "default_pg_max")]
-    pub max_connections: u32,
-    #[serde(default = "default_pg_min")]
-    pub min_connections: u32,
+    // Postgres connection details are NOT here (ADR-025): a `postgres` backend draws
+    // from the shared top-level `[postgres]` block, so one Niyam configures Postgres
+    // once. Any `url`/pool fields left in an old config are ignored.
 }
 
 fn default_pg_max() -> u32 {
@@ -228,38 +428,49 @@ pub enum ResolvedMargStore {
 }
 
 impl ControlPlaneClientConfig {
-    /// Resolve the node's Marg store from `marg_storage` (preferred) or the legacy
-    /// `marg_sqlite_path`, expanding an `env:VAR` Postgres DSN. Fails closed if the
-    /// backend is unknown or its required connection detail is missing.
-    pub fn resolved_marg_store(&self) -> anyhow::Result<ResolvedMargStore> {
-        if let Some(s) = &self.marg_storage {
-            return match s.backend.trim().to_ascii_lowercase().as_str() {
-                "postgres" | "postgresql" | "pg" => {
-                    let raw = s.url.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!("marg_storage.backend = \"postgres\" requires a `url`")
+    /// Resolve the node's Marg store (ADR-025). The backend comes from `marg_backend`
+    /// (preferred), else `marg_storage.backend`, else SQLite. A `postgres` backend
+    /// draws from the SHARED `[postgres]` block (`shared_pg`), never a per-node URL,
+    /// so one Niyam configures Postgres once. SQLite uses `marg_sqlite_path` (or
+    /// `marg_storage.path`). Fails closed on an unknown backend or a missing detail.
+    pub fn resolved_marg_store(
+        &self,
+        shared_pg: Option<&PostgresConfig>,
+    ) -> anyhow::Result<ResolvedMargStore> {
+        let backend = self
+            .marg_backend
+            .clone()
+            .or_else(|| self.marg_storage.as_ref().map(|s| s.backend.clone()))
+            .unwrap_or_else(|| "sqlite".to_string());
+        match backend.trim().to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" | "pg" => {
+                let pg = shared_pg.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Marg store backend is \"postgres\" but there is no [postgres] block; \
+                         configure Postgres ONCE at the top level and every component shares it (ADR-025)"
+                    )
+                })?;
+                Ok(ResolvedMargStore::Postgres {
+                    url: pg.resolved_url()?,
+                    max_connections: pg.max_connections,
+                    min_connections: pg.min_connections,
+                })
+            }
+            "sqlite" => {
+                let path = self
+                    .marg_storage
+                    .as_ref()
+                    .and_then(|s| s.path.clone())
+                    .or_else(|| self.marg_sqlite_path.clone())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "a sqlite Marg store needs marg_sqlite_path (or [control_plane.marg_storage].path)"
+                        )
                     })?;
-                    Ok(ResolvedMargStore::Postgres {
-                        url: expand_env(raw)?,
-                        max_connections: s.max_connections,
-                        min_connections: s.min_connections,
-                    })
-                }
-                "sqlite" => {
-                    let path = s.path.clone().or_else(|| self.marg_sqlite_path.clone()).ok_or_else(
-                        || anyhow::anyhow!("marg_storage.backend = \"sqlite\" requires a `path`"),
-                    )?;
-                    Ok(ResolvedMargStore::Sqlite { path })
-                }
-                other => anyhow::bail!(
-                    "unknown marg_storage.backend '{other}' (expected \"postgres\" or \"sqlite\")"
-                ),
-            };
-        }
-        // Legacy: a bare marg_sqlite_path means a SQLite store there.
-        match &self.marg_sqlite_path {
-            Some(path) => Ok(ResolvedMargStore::Sqlite { path: path.clone() }),
-            None => anyhow::bail!(
-                "a data-plane node needs [control_plane.marg_storage] (backend + url/path) or the legacy marg_sqlite_path"
+                Ok(ResolvedMargStore::Sqlite { path })
+            }
+            other => anyhow::bail!(
+                "unknown Marg store backend '{other}' (expected \"postgres\" or \"sqlite\")"
             ),
         }
     }
@@ -279,6 +490,11 @@ fn expand_env(value: &str) -> anyhow::Result<String> {
 pub struct ControlConfig {
     #[serde(default = "default_control_bind")]
     pub bind: String,
+    /// Store backend (ADR-025): `"sqlite"` (default, zero-dependency, single box) or
+    /// `"postgres"` (concurrent writers, scale; draws from the shared `[postgres]`).
+    #[serde(default = "default_store_backend")]
+    pub store_backend: String,
+    /// SQLite store file (when `store_backend = "sqlite"`).
     #[serde(default = "default_store_path")]
     pub store_path: String,
     /// Admin token for CLI/admin API. If unset, one is generated and printed on boot.
@@ -324,6 +540,12 @@ impl NiyamConfig {
                     anyhow::bail!("profile 'control' requires a [control] section (enrollment_token, ...)");
                 }
             }
+            Profile::SafetyServer => {
+                self.mode = "safety-server".to_string();
+                if self.safety_server.is_none() {
+                    anyhow::bail!("profile 'safety-server' requires a [safety_server] section (drishti_config_path, ...)");
+                }
+            }
             Profile::Gateway | Profile::Safety | Profile::Full => {
                 self.mode = "data-plane".to_string();
                 let gw = self.gateway.as_mut().ok_or_else(|| {
@@ -337,11 +559,22 @@ impl NiyamConfig {
                     gw.admin_mount = Some("/admin".to_string());
                 }
                 self.safety.enabled = matches!(p, Profile::Safety | Profile::Full);
-                if self.safety.enabled && self.safety.drishti_config_path.is_none() {
-                    anyhow::bail!(
-                        "profile '{}' enables the safety plane but safety.drishti_config_path is not set",
-                        p.as_str()
-                    );
+                if self.safety.enabled {
+                    match self.safety.mode {
+                        SafetyMode::Embedded if self.safety.drishti_config_path.is_none() => {
+                            anyhow::bail!(
+                                "profile '{}' enables embedded safety but safety.drishti_config_path is not set",
+                                p.as_str()
+                            );
+                        }
+                        SafetyMode::Remote if self.safety.service_url.is_none() => {
+                            anyhow::bail!(
+                                "profile '{}' enables remote safety but safety.service_url is not set",
+                                p.as_str()
+                            );
+                        }
+                        _ => {}
+                    }
                 }
             }
         }

@@ -17,8 +17,14 @@ services:
   niyam-node:
     image: niyam:latest
     command: ["run", "--profile", "full", "--config", "/etc/niyam/profiles/full.toml"]
+    # A high-throughput gateway opens many concurrent client + upstream-forward sockets;
+    # the default container nofile is exhausted under load ("Too many open files"). Raise
+    # it (P15). RUST_LOG=warn keeps per-request logging off the hot path.
+    ulimits:
+      nofile: { soft: 1048576, hard: 1048576 }
     environment:
       - NIYAM_PROFILE=full
+      - RUST_LOG=${RUST_LOG:-warn}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-sk-placeholder}
     volumes:
       # Holds node state AND the Drishti model cache (/var/lib/niyam/drishti-models).

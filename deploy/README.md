@@ -66,6 +66,34 @@ helm install niyam-gw      ./deploy/helm --set profile=gateway \
 data-plane). Provide your own config via `--set-file config=...`, or rely on the
 baked `/etc/niyam/profiles/<profile>.toml`.
 
+## Databases: one Niyam, one Postgres
+
+Niyam's default stores are file-based (SQLite): the control plane persists to
+`control-state.db`, and a dev gateway can use a SQLite Marg store. That is fine for a
+single control plane and most companies - back up the files and you are done.
+
+For a large fleet, use Postgres, and configure it **once**. A top-level `[postgres]`
+block is shared by every component that needs Postgres (the control-plane store and the
+node's Marg store); you never point different parts of Niyam at different Postgres
+connections. Keep the DSN out of the file with `env:VAR`:
+
+```toml
+[postgres]
+url = "env:NIYAM_POSTGRES_URL"   # postgres://niyam:pass@db:5432/niyam
+
+# control plane:
+[control]
+store_backend = "postgres"       # uses the shared [postgres]
+
+# ...or a gateway node:
+[control_plane]
+marg_backend = "postgres"        # also uses the shared [postgres]
+```
+
+On Postgres the control store takes concurrent writes and appends the audit record to a
+table instead of rewriting a file, which lifts the central write ceiling (see
+`docs/CAPACITY.md`). Run one Postgres for the deployment and point Niyam at it once.
+
 ## Cross-OS binaries
 
 The release pipeline (`.github/workflows/release.yml`) cross-compiles the static
@@ -123,3 +151,54 @@ future models). The `control` and `gateway` profiles need no model cache.
 
 To use your own models, a private mirror (air-gapped), or local files, edit the
 `[prompt]` / `[output]` artifact `source`/`location`/`sha256` in the Drishti config.
+
+## Running safety as a shared / GPU service (remote mode)
+
+Everything above is **embedded** safety: each gateway loads the models and runs them on
+its own CPU. Because the two AI-model filters are the throughput ceiling (see
+`docs/CAPACITY.md`), you can instead run the models **once** on a dedicated box (ideally
+a GPU one) and point gateways at it. That box runs **the same `niyam` binary** in
+`mode = "safety-server"` - there is no separate product and no external image:
+
+```toml
+# On the GPU box - niyam AS the safety service (safety-server.toml)
+[safety_server]
+bind        = "0.0.0.0:8443"
+drishti_config_path = "drishti.toml"   # execution_provider = "cuda" for GPU
+auth_token  = "env:DRISHTI_TOKEN"
+model_set   = "prod-2026-07"
+```
+
+```bash
+# GPU build (links the CUDA ONNX runtime); CPU build omits --features gpu
+niyam run --profile safety-server --config safety-server.toml
+```
+
+Then each gateway points at it in remote mode:
+
+```toml
+[safety]
+enabled     = true
+mode        = "remote"
+service_url = "https://drishti.internal:8443"
+auth_token  = "env:DRISHTI_TOKEN"   # never inline the secret
+model_set   = "prod-2026-07"        # server on a different set answers 409 -> fail closed
+fail_closed = true                   # default: block if the service is unreachable
+# tls_ca_pem_path = "/etc/niyam/drishti-ca.pem"   # for a private/self-signed cert
+```
+
+A remote gateway loads **no models** (`niyam safety provision` is a no-op and needs no
+model-cache volume), so it starts fast and stays small; the GPU and the model cache live
+in the `drishti-server`. If the service is ever unreachable, timed out, answers non-2xx,
+or serves a different `model_set`, the gateway **blocks** the call (422) instead of
+letting it through ungoverned. Set `fail_closed = false` only if you deliberately prefer
+availability over enforcement during a safety outage.
+
+Run the `drishti-server` inside your own trust boundary, over TLS, with a bearer token:
+request text carries the very PII and prompts the checks inspect. Never expose it on the
+public internet.
+
+**Embedded on a GPU instead.** To run the *in-process* models on a GPU (no separate
+service), build with the `gpu` feature (`cargo build -p niyam --features gpu`, links the
+CUDA ONNX runtime) and set `execution_provider = "cuda"` in the Drishti config. The
+default CPU build is unchanged.

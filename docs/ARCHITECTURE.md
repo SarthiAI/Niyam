@@ -16,10 +16,14 @@ re-verifies each pushed chain against the node's pinned public key. It serves an
 embedded web console and an admin API on one listener. There is one control plane per
 enterprise.
 
-State lives in a single JSON store written atomically, guarded by one writer. It
-holds the node registry, minted keys, the policy source and its compiled artifact,
-registered agents and tokens, submitted evaluation evidence, and generated compliance
-reports.
+State lives in memory for fast reads and is written through to a pluggable store per
+change (SQLite by default, or the shared Postgres for a large fleet), so reads stay
+fast while writes scale (ADR-025). It holds the node registry, minted keys, the policy
+source and its compiled artifact, registered agents and tokens, submitted evaluation
+evidence, and generated compliance reports; the aggregated audit is an append-only
+table. Postgres is configured ONCE in the shared `[postgres]` block and used by every
+component that needs it (the control store, the node's Marg store): one Niyam, one
+Postgres.
 
 ### Data plane
 
@@ -32,7 +36,11 @@ chain:
   request.
 - The data boundary (Drishti): content safety, wired as two Marg content hooks. The
   request hook scores prompt injection and redacts PII before the model sees it. The
-  response hook classifies output safety.
+  response hook classifies output safety. The models run either **embedded** in the
+  gateway (default) or on a shared **safety-server** the gateway calls in remote mode
+  (`niyam run --profile safety-server`, ideally on a GPU box) - the same decisions
+  either way. A remote safety backend that goes unreachable **fails closed** (the
+  gateway blocks rather than passing an ungoverned call), by default.
 - The action boundary (Kavach and Mudra): the deterministic policy gate. On the
   gateway it gates model calls. In the SDK it gates agent tool calls against a
   capability token.

@@ -1,0 +1,47 @@
+# Profile: safety (REMOTE backend)  -  gateway + Drishti content safety run by a
+# shared drishti-server instead of in-process. The gateway loads NO models; it
+# makes a fast authenticated call to the service (ideally on a GPU box), so safety
+# scales independently of gateways. All three boundaries still enforced.
+#
+#   niyam run --profile safety --config safety-remote.toml
+profile = "safety"
+
+[server]
+bind = "0.0.0.0:8080"
+
+[gateway]
+marg_config_path = "node.marg.toml"
+
+[safety]
+mode = "remote"
+# Base URL of your drishti-server, inside your own trust boundary, over TLS.
+service_url = "https://drishti.internal:8443"
+# Bearer token. Use env:VAR so the secret is never written in the config file.
+auth_token = "env:DRISHTI_TOKEN"
+# Pin the server's model set; a server on a different set answers 409 -> fail closed,
+# so a model-version change can never silently alter decisions. Omit to accept any.
+model_set = "prod-2026-07"
+# Block traffic (422) if the safety service is unreachable/timed out/non-2xx. Default
+# true: a call is never let through ungoverned because safety was down. Set false only
+# to deliberately fail OPEN during a safety outage.
+fail_closed = true
+# Same request-side thresholds as embedded.
+injection_threshold = 0.5
+redact_pii = true
+# For a private/self-signed service certificate inside the tenant:
+# tls_ca_pem_path = "/var/lib/niyam/drishti-ca.pem"
+# connect_timeout_secs = 2
+# request_timeout_secs = 10
+
+[audit]
+hybrid = true
+export_path = "/var/lib/niyam/audit/chain.jsonl"
+keypair_path = "/var/lib/niyam/node-audit.key"
+
+[control_plane]
+server = "http://niyam-control:9090"
+enrollment_token = "CHANGE_ME_enrollment_token"
+node_name = "safety-remote-1"
+policy_write_path = "/var/lib/niyam/central-policy.toml"
+marg_sqlite_path = "/var/lib/niyam/niyam-marg.db"
+push_interval_seconds = 30

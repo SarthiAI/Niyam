@@ -2214,12 +2214,14 @@ dependencies = [
  "pramana",
  "reqwest",
  "rust-embed",
+ "sarthiai-drishti-client",
  "sarthiai-drishti-core",
  "sarthiai-drishti-models",
  "sarthiai-drishti-regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "tokio",
  "toml",
  "tracing",
@@ -3295,11 +3297,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "sarthiai-drishti-core"
-version = "0.1.1"
+name = "sarthiai-drishti-client"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15cfedeb2783276c0d2b654a2e534be9560afc450578184d2f102650e33bb45a"
+checksum = "19ea3d25c3c4b82de95c694c41297ab9846a0cc50a2fdeedac8202d5ed4db651"
 dependencies = [
+ "async-trait",
+ "reqwest",
+ "sarthiai-drishti-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sarthiai-drishti-core"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "533af79206f9a6198a6e0366df502e2fca5f13e1f1c66f93690c9c0354dead95"
+dependencies = [
+ "async-trait",
  "figment",
  "hex",
  "ort",
@@ -3312,9 +3328,9 @@ dependencies = [
 
 [[package]]
 name = "sarthiai-drishti-models"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac993265b03941ceb7b3ffd5d20b45c11dcaecbe2bf05fddf1b5dbe05d16287b"
+checksum = "a64cd6c9c84fbe7994cfefc6aa17a368d86569b8c8788d7cc0900cb2bf2f9e57"
 dependencies = [
  "hex",
  "reqwest",
@@ -3324,9 +3340,9 @@ dependencies = [
 
 [[package]]
 name = "sarthiai-drishti-regex"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d28683084b0694af502a5542bb2d70b17d259f5739c10b9335b6a3ac15c2279"
+checksum = "d5c5745c59ff5a1145db4695f022b2a8c9dcf02cbfc9a4cce5193f8c3f72f274"
 dependencies = [
  "regex",
 ]

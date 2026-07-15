@@ -8,8 +8,18 @@ image:
 # control | gateway | safety | full
 profile: control
 
+# Replicas. Control is single-writer: keep 1 (make it available with a replicated
+# volume + fast reschedule, not active-active). Data-plane profiles are stateless
+# enforcers: raise this to scale horizontally behind the Service.
+replicaCount: 1
+
 # Mounted as /etc/niyam/config.toml. Leave empty to use the baked /etc/niyam/profiles/<profile>.toml.
 config: ""
+
+# For data-plane profiles (gateway/safety/full): the Marg config, mounted as
+# /etc/niyam/node.marg.toml. Point the profile config's `gateway.marg_config_path`
+# at that path. Leave empty to use the baked profile Marg config.
+margConfig: ""
 
 # Injected as env (tokens/keys should come from a Secret in real use).
 env:
@@ -26,4 +36,20 @@ persistence:
   # models); use at least 4Gi. Override per profile: --set persistence.size=4Gi
   size: 1Gi
 
+# Container resource requests/limits. Empty by default (best-effort). Set per profile
+# in production so the scheduler can place and protect the node.
 resources: {}
+
+# Liveness/readiness/startup probes on /niyam/health (no auth). The startup window is
+# sized to cover the safety/full one-time model load without a premature liveness kill.
+probes:
+  enabled: true
+  startup:
+    periodSeconds: 5
+    # 5s * 60 = up to 300s for startup (covers the ~2-minute two-model safety load).
+    failureThreshold: 60
+
+# Pin a profile to a sized node pool / spread replicas.
+nodeSelector: {}
+tolerations: []
+affinity: {}

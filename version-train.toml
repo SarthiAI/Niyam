@@ -26,8 +26,22 @@ crates = ["marg-core", "marg-server", "marg-providers", "marg-storage"]
 # audit is now bounded in memory. See MARG-BOUNDED-AUDIT-WORKORDER.md.
 
 [external.drishti]
-version = "0.1.1"
-crates = ["sarthiai-drishti-core", "sarthiai-drishti-models", "sarthiai-drishti-regex"]
+version = "0.1.2"
+crates = [
+    "sarthiai-drishti-core",
+    "sarthiai-drishti-models",
+    "sarthiai-drishti-regex",
+    "sarthiai-drishti-client",
+]
+# 0.1.2 ships the operator-choosable safety backend (P17, ADR-024): a
+# backend-agnostic `SafetyEngine` trait in drishti-core; a `SafetyError` that
+# splits `Unavailable` (backend unreachable/timeout/non-2xx/model-set mismatch,
+# which the host MUST fail closed on) from an `Engine` verdict fault; the new
+# `sarthiai-drishti-client` crate (`RemoteDrishti`, talks to a `drishti-server`
+# over authenticated TLS JSON: /v1/check/{prompt,pii,output}); and an optional
+# GPU execution provider on the embedded engine (cuda/tensorrt cargo features).
+# The CPU-embedded default is byte-for-byte the 0.1.1 behaviour; the embedded
+# `Drishti` + check_* methods are source-compatible (additive increment).
 
 # The ONNX runtime Drishti's classifiers load (P10, ADR-016). Drishti's `ort`
 # (2.0.0-rc.12, ORT_API_VERSION 24) uses `load-dynamic`, so libonnxruntime is a

@@ -88,13 +88,20 @@ niyam run --profile full    --config examples/profiles/full.toml
 
 The same binary serves every role. Pick a profile with `--profile`:
 
-| Profile   | What runs                                                        | Serves          |
-|-----------|-----------------------------------------------------------------|-----------------|
-| `control` | policy, keys, capability issuer, audit aggregation, console      | 9090            |
-| `gateway` | LLM gateway (Marg) plus Kavach gate plus PQ audit                | 8080            |
-| `safety`  | gateway plus Drishti content safety                              | 8080            |
-| `full`    | safety plus the Marg admin router                                | 8080 and /admin |
-| `gate`    | the embedded action gate, as the SDK, inside your own app        | in your app     |
+| Profile         | What runs                                                        | Serves          |
+|-----------------|-----------------------------------------------------------------|-----------------|
+| `control`       | policy, keys, capability issuer, audit aggregation, console      | 9090            |
+| `gateway`       | LLM gateway (Marg) plus Kavach gate plus PQ audit                | 8080            |
+| `safety`        | gateway plus Drishti content safety (embedded)                   | 8080            |
+| `full`          | safety plus the Marg admin router                                | 8080 and /admin |
+| `safety-server` | the content-safety models as a shared service (put it on a GPU)  | 8443            |
+| `gate`          | the embedded action gate, as the SDK, inside your own app        | in your app     |
+
+Content safety runs two ways from the one binary: **embedded** (the `safety`/`full`
+gateway loads the models itself, the default) or **remote** (`[safety] mode = "remote"`
+points a gateway at a `safety-server` box, ideally a GPU one). Same decisions either way;
+the split lets safety scale independently and off the gateway's critical path. See
+`docs/CONFIGURATION.md` and `docs/CAPACITY.md`.
 
 ## Documentation
 

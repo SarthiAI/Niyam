@@ -62,9 +62,11 @@ shown at top severity and should not be trusted.
 ## Profiles
 
 The same binary and image serve every role. Pick a profile at run time with
-`--profile control|gateway|safety|full`, or set `NIYAM_PROFILE`, or declare
-`profile = "..."` in the config. A profile composes the planes and the config
-supplies the specifics. The `gate` profile is the SDK, not a binary run.
+`--profile control|gateway|safety|full|safety-server`, or set `NIYAM_PROFILE`, or
+declare `profile = "..."` in the config. A profile composes the planes and the config
+supplies the specifics. The `gate` profile is the SDK, not a binary run. The
+`safety-server` profile runs the content-safety models as a shared service (see "Data
+protection classifiers" below).
 
 A profile overrides the config's own plane toggles. Running `--profile gateway`
 against a config that enables safety will turn safety off, because the profile owns
@@ -110,11 +112,18 @@ profile with `values.profile`, which also picks the service port.
 
 ## Backups
 
-Back up the control-plane store (`[control].store_path`) and the issuer keypair
-(`[control].issuer_keypair_path`). Back up each node's audit signing key
-(`[audit].keypair_path`): losing it makes that node's past chain unverifiable. The
-store is the source of truth for policy, keys, agents, tokens, evidence, and
-compliance history.
+Back up the control-plane store and the issuer keypair
+(`[control].issuer_keypair_path`). The store is either a SQLite file
+(`[control].store_path`, default `control-state.db`, back it up like any file) or the
+shared Postgres (`store_backend = "postgres"`, back it up with your normal Postgres
+backups); it is the source of truth for policy, keys, agents, tokens, evidence, and
+compliance history. Back up each node's audit signing key (`[audit].keypair_path`):
+losing it makes that node's past chain unverifiable.
+
+For a large fleet use Postgres for the control store (and the node Marg store): it
+takes concurrent writes and does not rewrite a whole file per change, which lifts the
+central write ceiling (see `docs/CAPACITY.md`). Configure it once in the shared
+`[postgres]` block; one Niyam uses one Postgres.
 
 ## Data protection classifiers
 
@@ -127,3 +136,29 @@ sha256-verified). Pre-warm and pre-flight the model cache with
 pinned by reference (repo + sha256) and fetched into the cache; size the cache volume
 for ~1.4 GB (at least 4 Gi). Full detail: `deploy/README.md`, the model cache section.
 To use your own models, edit the Drishti config `[prompt]` / `[output]` artifacts.
+
+### Running safety on a shared / GPU box (remote mode)
+
+The two AI-model checks (prompt-injection, output-safety) are the throughput ceiling on
+CPU (see `docs/CAPACITY.md`). To lift it, run the models once on a separate box as the
+same binary in safety-server mode, and point gateways at it:
+
+```
+# On the safety box (a GPU box built with --features gpu runs the models on-device)
+niyam run --profile safety-server --config safety-server.toml   # serves :8443
+
+# Each gateway, in remote mode
+[safety]
+mode        = "remote"
+service_url = "https://safety.internal:8443"
+auth_token  = "env:DRISHTI_TOKEN"
+model_set   = "prod-2026-07"     # a server on a different set answers 409 -> fail closed
+fail_closed = true               # default: block if the safety service is unreachable
+```
+
+Measured on an NVIDIA A40, the safety-server ran prompt-injection at ~196 checks/sec and
+output-moderation at ~100/sec (versus 17-44 and 1-4/sec in-gateway on CPU), with identical
+decisions to embedded. Keep the gateway and the safety box in the same region / private
+network - the request text carries the very PII and prompts the checks inspect, so never
+send it across the public internet. Full config reference: `docs/CONFIGURATION.md`
+(`[safety]` remote fields and `[safety_server]`).

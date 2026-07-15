@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::Subcommand;
 
-use crate::config::NiyamConfig;
-use crate::safety::SafetyEngine;
+use crate::config::{NiyamConfig, SafetyMode};
+use crate::safety::SafetyPlane;
 
 #[derive(Subcommand)]
 pub enum SafetyCommand {
@@ -33,6 +33,14 @@ pub async fn run(command: SafetyCommand) -> anyhow::Result<()> {
 
 async fn provision(config: PathBuf) -> anyhow::Result<()> {
     let cfg = NiyamConfig::load(&config)?;
+    // Remote mode runs no local models: the drishti-server owns the cache, so
+    // there is nothing on this node to provision.
+    if cfg.safety.mode == SafetyMode::Remote {
+        println!(
+            "safety.mode = \"remote\": models live in the drishti-server, nothing to provision here"
+        );
+        return Ok(());
+    }
     let path = cfg.safety.drishti_config_path.clone().context(
         "this config has no safety.drishti_config_path; there are no safety models to provision",
     )?;
@@ -40,7 +48,7 @@ async fn provision(config: PathBuf) -> anyhow::Result<()> {
     // Drishti's construction uses a blocking HTTP client that owns its own runtime;
     // build it on a blocking thread so that runtime is not dropped inside async.
     let path_for_task = path.clone();
-    tokio::task::spawn_blocking(move || SafetyEngine::from_config_path(&path_for_task))
+    tokio::task::spawn_blocking(move || SafetyPlane::embedded(&path_for_task))
         .await
         .context("provision task panicked")?
         .with_context(|| format!("provisioning safety models from {path}"))?;

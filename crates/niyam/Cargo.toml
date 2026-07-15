@@ -36,10 +36,12 @@ marg-server    = { workspace = true }
 marg-providers = { workspace = true }
 marg-storage   = { workspace = true }
 
-# Safety plane. Niyam calls drishti-core directly and runs its own serving.
+# Safety plane. Niyam calls drishti-core directly and runs its own serving, OR
+# points a RemoteDrishti at a shared drishti-server (embedded vs remote, P17).
 sarthiai-drishti-core   = { workspace = true }
 sarthiai-drishti-models = { workspace = true }
 sarthiai-drishti-regex  = { workspace = true }
+sarthiai-drishti-client = { workspace = true }
 
 # Runtime + config + the merged listener.
 tokio = { workspace = true }
@@ -60,9 +62,22 @@ sha2 = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 
+# Control-plane store backend (P18, ADR-025): pluggable SQLite (default) or the
+# shared Postgres. Runtime queries only (no compile-time macros, so no offline prep).
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres"] }
+
 # Control plane UI (P03): the console is embedded and served from the same binary.
 rust-embed = { workspace = true }
 mime_guess = { workspace = true }
+
+[features]
+default = []
+# Build the EMBEDDED Drishti classifiers with CUDA GPU support so a gateway on a
+# GPU box runs the models on-device. Off by default: the CPU build is byte-for-byte
+# the shipped behaviour. The operator still selects the provider in the Drishti
+# config TOML (`execution_provider`); this feature only links the CUDA runtime.
+# Remote mode needs none of this - the GPU lives in the drishti-server. (P17)
+gpu = ["sarthiai-drishti-core/cuda"]
 
 [lints]
 workspace = true

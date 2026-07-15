@@ -6,6 +6,7 @@
 
 mod audit;
 mod config;
+mod control_backend;
 mod control_server;
 mod control_store;
 mod ctl;
@@ -16,6 +17,7 @@ mod parikshacmd;
 mod pramanacmd;
 mod protocol;
 mod safety;
+mod safety_server;
 mod safetycmd;
 
 use std::path::PathBuf;
@@ -104,7 +106,10 @@ async fn main() -> anyhow::Result<()> {
             match cfg.mode.as_str() {
                 "data-plane" => dataplane::run(cfg).await,
                 "control-plane" => control_server::run(cfg).await,
-                other => anyhow::bail!("unknown mode '{other}' (expected data-plane or control-plane)"),
+                "safety-server" => safety_server::run(cfg).await,
+                other => anyhow::bail!(
+                    "unknown mode '{other}' (expected data-plane, control-plane, or safety-server)"
+                ),
             }
         }
         Command::Bom => {

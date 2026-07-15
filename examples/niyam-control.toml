@@ -4,9 +4,17 @@ mode = "control-plane"
 
 [control]
 bind = "127.0.0.1:9090"
-store_path = "control-state.json"
+# Store backend: "sqlite" (default, a file, great for a single control plane) or
+# "postgres" (large fleets; draws from the shared [postgres] block below).
+store_backend = "sqlite"
+store_path = "control-state.db"
 # CHANGE these before any real use. If admin_token is omitted, one is generated
 # and printed to stdout on first boot. The admin_token gates the CLI/UI; the
 # enrollment_token is the bootstrap secret nodes present to enroll.
 admin_token = "CHANGE_ME_admin_token"
 enrollment_token = "CHANGE_ME_enrollment_token"
+
+# For a large fleet, use Postgres for the control store. Configure Postgres ONCE
+# here and set store_backend = "postgres" above (one Niyam, one Postgres):
+#   [postgres]
+#   url = "env:NIYAM_POSTGRES_URL"   # postgres://niyam:pass@db:5432/niyam

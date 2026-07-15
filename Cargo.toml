@@ -43,9 +43,15 @@ marg-server    = "0.1.5"
 marg-providers = "0.1.5"
 marg-storage   = "0.1.5"
 
-sarthiai-drishti-core   = "0.1.1"
-sarthiai-drishti-models = "0.1.1"
-sarthiai-drishti-regex  = "0.1.1"
+# 0.1.2 adds the operator-choosable safety backend: a backend-agnostic
+# SafetyEngine trait + a SafetyError that splits Unavailable (fail-closed) from a
+# model verdict, the new sarthiai-drishti-client (RemoteDrishti over authenticated
+# TLS JSON), and an optional GPU execution provider on the embedded engine (CPU
+# default is byte-identical). See P17 / ADR-024.
+sarthiai-drishti-core   = "0.1.2"
+sarthiai-drishti-models = "0.1.2"
+sarthiai-drishti-regex  = "0.1.2"
+sarthiai-drishti-client = "0.1.2"
 
 # ── Shared third-party ───────────────────────────────────────────────────────
 serde = { version = "1", features = ["derive"] }

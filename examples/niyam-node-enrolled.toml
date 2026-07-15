@@ -36,16 +36,16 @@ push_interval_seconds = 30
 # budgets applied. It MUST be the SAME store the gateway uses (marg.toml [storage]).
 #
 # PRODUCTION: use Postgres. SQLite is single-file and single-node; it does not scale
-# and should not back a production gateway.
-[control_plane.marg_storage]
-backend = "postgres"
-# Keep the password out of the config: env:VAR is read from the environment.
-url = "env:NIYAM_MARG_DATABASE_URL"   # e.g. postgres://niyam:pass@db:5432/marg
-max_connections = 10
-min_connections = 1
+# and should not back a production gateway. A "postgres" backend draws from the SHARED
+# [postgres] block below (one Niyam, one Postgres) - no per-node DSN here.
+marg_backend = "postgres"
 
-# DEV / single node only: a SQLite file instead of the block above.
-#   [control_plane.marg_storage]
-#   backend = "sqlite"
-#   path = "niyam-marg.db"
-# (The legacy `marg_sqlite_path = "niyam-marg.db"` shorthand still works too.)
+# DEV / single node only: a SQLite file instead.
+#   marg_backend = "sqlite"
+#   marg_sqlite_path = "niyam-marg.db"
+
+# The ONE Postgres this node shares (used by the Marg store here, and any future
+# component that needs Postgres). Configure it once.
+[postgres]
+url = "env:NIYAM_POSTGRES_URL"   # e.g. postgres://niyam:pass@db:5432/niyam
+max_connections = 10

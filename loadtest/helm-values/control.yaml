@@ -1,0 +1,13 @@
+# Control plane on Civo K3s. Single-writer store -> one replica, made available with
+# a replicated volume + fast reschedule (not active-active). Supply the admin +
+# enrollment tokens via --set-file config=<control.toml> at install time.
+profile: control
+replicaCount: 1
+service:
+  type: ClusterIP
+persistence:
+  enabled: true
+  size: 2Gi
+resources:
+  requests: { cpu: "1", memory: "1Gi" }
+  limits: { cpu: "3", memory: "3Gi" }

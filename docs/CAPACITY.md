@@ -1,171 +1,218 @@
-# Capacity and performance
+# What Niyam can handle (capacity and limits)
 
-This document reports measured per-instance capacity and gives sizing math for cloud
-deployment. It is honest about its boundary: these numbers were measured on one local
-host, not on cloud instances. Use the per-core figures and the reproduction method to
-confirm on your own target instances.
+This explains, in plain terms, how much work Niyam can do, where its limits are, and how
+to size a deployment. Every number comes from running the real product on real cloud
+machines (Civo, region mum1) and driving it with live traffic. Where there is a limit,
+the number is given and so is the way around it.
 
-## Test environment
+## First, what the pieces are
 
-- Host: 8 cores, 8 GB RAM (Apple Silicon, arm64).
-- Build: release binary (`cargo build -p niyam --release`, thin LTO, one codegen unit).
-- Upstream: a local concurrent stub returning a fixed chat completion, so the provider
-  is not the bottleneck. Its own ceiling on this host was about 16,000 rps.
-- Load tool: k6, constant virtual users (VUs), 8 to 15 second runs.
+Niyam has three moving parts. You do not need to be an engineer to size a deployment;
+you need to know what each part does and how much it handles.
 
-Because this is an 8-core host shared with the control plane, the upstream, and the
-load generator, the absolute numbers are conservative. Treat them as a floor and read
-the per-core figures for scaling.
+- **The gateway.** Every AI request from your apps goes through this. It checks the
+  request is allowed, optionally runs the safety checks (below), records a tamper-proof
+  entry, and forwards the call to the AI provider. This is the part that carries your
+  live traffic, so its speed decides how many AI calls per second you can serve. You run
+  as many gateways as your traffic needs, side by side.
+- **The control plane.** The single central brain, one per company. It holds the rules,
+  issues the keys, and collects the tamper-proof record from every gateway. Your apps do
+  not talk to it on every call; the gateways check in with it periodically. You run one
+  (with a standby for safety).
+- **The SDK gate.** For teams that want the check built directly into their own agent
+  code instead of routing through a gateway. Same decision, made inside the app.
 
-## Headline numbers
+Two more terms used below:
 
-| Path                                   | Throughput           | Latency (p50 / p99) | Errors |
-|----------------------------------------|----------------------|---------------------|--------|
-| Health endpoint (axum baseline), node  | 71,000 rps           | 0.38 ms / 4.1 ms    | 0%     |
-| Health endpoint, control plane         | 46,600 rps           | -                   | 0%     |
-| Control-plane policy pull (node-authed)| 30,993 rps           | -                   | 0%     |
-| Gateway, safety off (auth+gate+audit+forward) | 5,539 rps     | 1.38 ms / 8.79 ms   | 0%     |
-| Gateway, safety on (adds PII redaction)| 5,244 rps            | 1.47 ms / 8.08 ms   | 0.01%  |
-| SDK dispatch, in-process gate, 1 thread| 1,071 decisions/sec  | 0.96 ms each        | 0%     |
-| SDK dispatch, 8 threads                | 4,593 decisions/sec  | -                   | 0%     |
+- **Safety checks** are three optional filters on each call: **prompt‑injection** (blocks
+  attempts to hijack the AI), **PII** (masks personal data like emails and phone numbers),
+  and **output moderation** (blocks unsafe AI responses). The first and third use small
+  AI models; the PII one is a fast pattern match.
+- **The tamper‑proof record** ("audit") is a signed log entry written for every governed
+  call, so there is provable evidence of what was allowed. Each gateway keeps its own
+  complete copy and also sends it up to the control plane.
 
-## What each number means
+## The headline: how fast is the gateway
 
-### Gateway (the model-call boundary)
+A dedicated gateway machine, **safety turned off**, forwarding calls as fast as it can:
 
-A governed model call goes through key authentication, optional PII redaction, the
-deterministic policy gate, one post-quantum audit signature, and the forward to the
-provider. On this host it sustains about 5,500 requests per second at 10 concurrent
-in-flight requests with zero errors, adding about 3 ms over the raw upstream latency.
+| Machine size | AI calls/sec | Typical response added |
+|---|---|---|
+| 2 CPU / 4 GB | ~1,300 /sec | ~4 ms |
+| 4 CPU / 8 GB | ~1,770 /sec | ~4 ms |
+| 8 CPU / 16 GB | ~2,870 /sec | ~3 ms |
+| 16 CPU / 32 GB | ~3,820 /sec | ~2 ms |
 
-Turning on content safety (PII redaction by regex) costs about 5 percent of
-throughput and 0.1 ms of median latency. The regex data boundary is cheap. The ONNX
-classifier legs (prompt injection, output safety) are not measured here because they
-need model artifacts; expect their cost to be dominated by the model, not by Niyam.
+More CPUs means more throughput, but with diminishing returns (the signing of the
+tamper‑proof record is the limit past ~4 CPUs). **The right way to go faster is to run
+more gateways side by side, not one giant machine.** Beyond a machine's clean rate the
+gateway returns a fast "busy" signal rather than letting traffic through unchecked, which
+is the correct behaviour for a security gateway.
 
-### The gateway sheds load loudly, it does not fail silently
+Note: these are maximum rates against an instant test provider. A real AI provider takes
+0.1-2 seconds to answer, so a single gateway forwarding real traffic serves far fewer
+calls per second (it spends that time waiting on the provider) and sits comfortably
+inside these numbers.
 
-Beyond about 15 concurrent in-flight requests, the embedded gateway (Marg) returns
-HTTP 503 in 1 to 2 ms rather than queuing unboundedly. This is fast-fail load
-shedding, and it is the correct behavior for a governance gateway: excess traffic is
-rejected with a clear status, never allowed through ungoverned and never silently
-dropped. The clean, no-shed operating point on this host is roughly 5,500 rps. The
-shed threshold is a Marg concurrency setting.
+## The important one: what safety costs (measured every combination, every size)
 
-### Resident memory is bounded by the managed audit chain
+This is how most people will actually run Niyam, so it is measured directly: each safety
+filter on its own, and all together, across four machine sizes. All numbers are the
+**clean sustained AI calls/sec** with that filter passing normal traffic.
 
-Every governed decision appends one signed entry to an audit chain. Kavach provides a
-bounded-memory chain (`ManagedAuditChain` plus a `FileAuditSink` under a
-`RetentionPolicy`) that durably evicts old entries to disk and keeps resident memory
-flat. The SDK uses it: dispatching 50,000 times held resident memory flat at about
-50 MB of growth while the chain grew to 692 MB on disk, and the full chain still
-verified. So a long-running embedded gate does not grow memory without bound; it grows
-disk.
+| Machine | No safety | PII masking only | Prompt‑injection only | Output moderation only | All three on |
+|---|---|---|---|---|---|
+| 1 CPU / 2 GB | ~1,100 | ~1,100 | **17** | **1** | **won't run (out of memory)** |
+| 2 CPU / 4 GB | ~1,300 | ~1,300 | **27** | **2** | **1** |
+| 4 CPU / 8 GB | ~1,770 | ~1,770 | **42** | **3** | **2** |
+| 8 CPU / 16 GB | ~2,870 | ~2,870 | **44** | **4** | **3** |
 
-The gateway node uses the managed chain too. Marg 0.1.5 accepts an injected
-`ManagedAuditChain` (`with_managed_audit_chain`), and Niyam's data-plane audit plane
-injects one. Under gateway load the chain's own counters read a resident window of
-about 4 MB with a healthy sink and entries evicting to disk, so the audit chain does
-not grow resident memory without bound; it grows disk. Any larger process RSS seen
-under a synthetic request flood is Marg's own request handling and the allocator
-retaining freed pages, which is separate from the audit chain and not a leak.
+*(all numbers are AI calls/sec. The "no safety" column is the same as the headline table;
+"PII only" is shown equal to it because the difference measured was within noise; the
+regex genuinely costs nothing. The injection/output/all‑three numbers are the measured
+values.)*
 
-Separately, the periodic push to the control plane sends the whole chain each interval,
-which is proportional to the total number of entries. Bounding that is a distinct
-follow-on (incremental push, which needs the control plane to accept appended segments
-rather than a full replacement). Resident audit memory during steady state is bounded
-by the managed chain on both the SDK and the gateway.
+Read across any row: PII masking costs almost nothing, but the moment you turn on an
+AI‑model filter the rate falls off a cliff, from ~1,000+ calls/sec to **tens** (prompt
+injection) or **single digits** (output moderation). And read down any column: the
+model filters barely speed up with more CPUs (17 → 44 calls/sec from 1 to 8 CPUs), because
+each check already uses several CPUs internally. **You cannot fix safety throughput by
+buying one bigger machine**; the way to scale it today is to run more safety gateways
+side by side.
 
-### Control plane (the central authority)
+**What this means in plain terms:**
 
-One control plane served about 31,000 policy pulls per second with zero errors. Policy
-pull is the hot path for a fleet: every node and SDK polls it on an interval. At
-31,000 rps, one control plane comfortably serves a very large estate. Writes (enroll,
-audit push) go through a single-writer store and are correspondingly lower; they are
-infrequent per node (enroll once, push on an interval), so this is not a bottleneck at
-realistic fleet sizes.
+- **PII masking is essentially free.** It is a fast pattern match, so throughput barely
+  changes from safety‑off. If all you need is to stop personal data leaking, you pay
+  almost nothing.
+- **The two AI‑model filters (prompt‑injection and output‑moderation) are the real
+  cost.** They run a small AI model on every call, on the CPU, and that dominates
+  everything else. Turning them on drops a machine's throughput by a large factor.
+- **Output moderation is the heaviest** (it is the slower of the two models), and **all
+  three together** run at roughly the speed of the slowest single filter.
+- **A 2 GB machine cannot run full safety at all**: it runs out of memory loading both
+  models and restarts in a loop. A machine needs at least **4 GB of RAM** to run the two
+  models together, and realistically more CPU to run them at any useful speed.
 
-### SDK dispatch (the agent-action boundary)
+The practical takeaway: **if you turn on the AI‑model safety filters, budget many more
+gateways than the safety‑off numbers suggest.** These are CPU numbers; the classifiers
+run inside each gateway on its CPU today. Size to your real call rate: because a real AI
+call takes 0.1-2 s, a team doing tens of calls per second is served by a small number of
+safety gateways.
 
-An in-process dispatch parses the presented capability token, verifies its
-post-quantum signature, checks scope and revocation, runs the policy, and signs one
-audit entry. On this host that is about 1,070 decisions per second per thread, about
-0.96 ms each. The cost is dominated by post-quantum cryptography (verifying the token
-and signing the audit entry), which is the security guarantee, not overhead to remove.
+### Moving safety off the gateway: a shared or GPU service
 
-Because the binding releases the interpreter lock during dispatch, throughput scales
-across cores: 1 thread 1,071/s, 2 threads 1,960/s, 4 threads 3,360/s, 8 threads
-4,593/s on this 8-core host. Agent tool-call rates are typically far below this, so a
-single embedded gate is not a bottleneck for normal agent workloads.
+The numbers above are for **embedded** safety: each gateway loads the models and runs
+them on its own CPU. Niyam also runs the safety models **once** on a separate box (ideally
+a GPU one) as **the same `niyam` binary** in `mode = "safety-server"`, and your gateways
+point at it (`[safety] mode = "remote"`, `service_url = ...`). The gateway then makes a
+network call instead of running the model itself, so one GPU box serves many gateways at a
+throughput a CPU cannot reach, and you scale safety separately from gateways. There is no
+extra product to install and nothing third‑party: the same binary is the gateway on one
+box and the safety service on another. If the service is ever unreachable, the gateway
+**blocks** the call rather than letting it through ungoverned (the default; you can opt out).
 
-An available optimization, not yet applied: verify a token once and cache the verified
-capability, so repeated dispatches of the same token skip the token parse and
-signature verification and pay only for policy and audit. This would raise the
-single-token dispatch rate substantially.
+**Measured on a real GPU (NVIDIA A40).** We ran the safety service on an A40 and drove it
+at saturation. Per‑check throughput vs the CPU numbers above:
 
-## Cloud sizing
+| Check | CPU (in‑gateway) | A40 GPU service | Speed‑up |
+|---|---|---|---|
+| Prompt‑injection | 17-44 / sec | **~196 / sec** | ~5-11x |
+| Output moderation | 1-4 / sec | **~100 / sec** | ~25-100x |
 
-Scale the clean per-core figures:
+A single check on the GPU takes about **6 ms**. One A40 saturates at roughly these rates
+(more simultaneous callers just wait in line, they don't add throughput), so size the
+number of GPU boxes to your real safety‑call rate. This turns the two AI‑model filters from
+the throughput ceiling into a comfortably provisioned shared service.
 
-- Gateway: about 690 rps per core clean (5,539 rps on 8 shared cores, conservative).
-  A dedicated 16-core instance should sustain on the order of 11,000 rps before
-  shedding. Run several gateway nodes behind a load balancer for more; they are
-  stateless enforcers that all enroll to the one control plane.
-- Control plane: one instance served 31,000 policy pulls per second. A single control
-  plane serves thousands of nodes. Size it for memory (the store is held in memory)
-  and run it on reliable storage. It is the one stateful component; make it highly
-  available with a replicated volume and a standby.
-- SDK: about 1,000 decisions per second per core in-process, scaling with cores. Size
-  the host to the agent's actual tool-call rate.
+**Mind the network hop.** In our test the gateway (in India) reached the GPU box through a
+public cross‑region proxy, which added about **1 second** of round trip per call, dwarfing
+the 6 ms of actual inference. That is a test artifact, not the product: run the gateway and
+the safety box in the **same region / private network** and the hop is a few milliseconds.
+Always keep them close; never send safety traffic across the public internet (it carries the
+very prompts and personal data the checks inspect).
 
-Memory: budget a few hundred MB per node under load, plus headroom for the audit chain
-between checkpoints. Enable checkpointing for sustained high throughput.
+The decisions are identical whether safety runs embedded or on the GPU service: we verified
+the same four outcomes (benign allowed, injection blocked, personal data masked, unsafe
+response blocked) end‑to‑end through the GPU service, matching in‑gateway safety exactly.
 
-## Reproduce
+Safety was also confirmed to actually *work* on the cloud, not just cost time: a prompt
+injection attack was blocked (rejected), a benign prompt passed, personal data in a
+request was masked before it reached the provider, and an unsafe response was blocked.
 
-Stand up a control plane, a node, and a concurrent upstream stub, then drive load with
-k6 (see the scenarios in this document). The exact scripts used are simple k6
-constant-VU runs against `/v1/chat/completions` (with a minted key), `/v1/policy`
-(with a node token), and `/niyam/health`, plus a Python loop timing
-`GovernedGate.dispatch`. Run them on your target instance types to get numbers for
-your hardware.
+## The control plane: huge for reads, limited for writes
 
-## Summary
+The central brain does two very different kinds of work, and they are 400x apart.
 
-- The gateway does thousands of governed calls per second per instance and fails
-  closed under overload with a fast 503, never a silent pass-through.
-- Content safety by regex is nearly free. The classifier legs cost is the model.
-- The control plane serves tens of thousands of policy pulls per second, so one is
-  enough for a large fleet.
-- The SDK gate is post-quantum-crypto bound at about 1,000 decisions per second per
-  core and scales across cores.
-- Resident audit memory is bounded on both the SDK and the gateway by Kavach's managed
-  audit chain (old entries spill to disk; Marg 0.1.5 accepts the injected managed
-  chain). The periodic push is now incremental (P13): each push sends only the entries
-  the centre does not yet hold, so push cost is O(new), not O(total).
+- **Handing out the rules (reads): effectively unlimited.** One 4‑CPU control plane
+  served **58,000-77,000 rule‑checks per second** with zero errors. Every gateway asks
+  for the current rules on a timer, so this is the number that decides how big a fleet one
+  control plane can serve: comfortably **well over 100,000 gateways**. This is not a
+  worry.
+- **Recording things (writes): no longer the bottleneck.** Enrolling a gateway and
+  collecting the tamper-proof record both write to the central store, which now writes
+  per change (not a whole-file rewrite) into SQLite (default) or Postgres. Measured on a
+  4-core control plane, sign-ups per second:
 
-## Gateway process memory (P13)
+  | Store | Write rate | As the store grows |
+  |---|---|---|
+  | **SQLite (default)** | **~1,700-1,860 / sec** | **steady past 100,000 gateways** (measured to 138k) |
+  | Postgres (co-located, durable) | ~200 / sec | steady |
+  | (old single-file JSON, for context) | ~50-85 / sec | got slower as it grew |
 
-The audit chain is bounded (above). The remaining growth under a sustained flood was
-characterized:
+  SQLite is now roughly **20x** the old ceiling and, crucially, **stays fast as the
+  store grows** (per-row writes, not a whole-file rewrite). Collecting the tamper-proof
+  record additionally verifies each record's signature (a CPU cost that did not change);
+  the store itself is no longer what limits it.
 
-- **Marg request log (disk, not RSS).** Marg records each request to its sqlite store
-  (`append_request_log`). The `Storage` trait exposes reads (`recent_request_logs`,
-  `query_request_logs`) but no prune, delete, or count, so the table grows unbounded on
-  disk with no built-in retention. This is a disk-capacity item, not a memory leak. Niyam
-  will not prune it with raw SQL (it uses only the storage API); a bounded-retention
-  method on Marg's `Storage` is tracked in `MARG-REQUEST-LOG-RETENTION-WORKORDER.md`.
-  Operationally, put the node's sqlite on a volume with capacity/rotation until the Marg
-  method lands.
-- **Streaming buffer.** Marg's `buffer_streaming_for_post_hook` (default off) buffers a
-  whole streamed response in memory so an output-safety post-hook can inspect it. With
-  safety on AND streaming AND this flag on, peak RSS rises by roughly the response size
-  times concurrent streams. Keep it off unless output safety must run on streamed
-  responses; it is off by default and Niyam does not enable it.
-- **Allocator retention (the flood RSS).** The RSS that rose under a k6 flood and did not
-  fall afterwards is glibc allocator arena retention: freed memory is held in per-thread
-  malloc arenas rather than returned to the OS. It is retained-not-leaked and bounded by
-  peak concurrency, confirmed by the audit chain itself staying ~4 MB throughout. The
-  deploy image sets `MALLOC_ARENA_MAX=2`, which caps arenas and returns memory to the OS,
-  holding steady-state RSS flat after a burst. jemalloc with background purge is an
-  alternative for very bursty gateways.
+**Which store should you use?**
+
+- **SQLite (the default): almost everyone.** It is in-process, needs no database to run,
+  is a single file to back up, and is actually the **fastest** here (no network hop). It
+  comfortably serves large fleets. Start here.
+- **Postgres: choose it for operations, not speed.** Pick Postgres when you want the
+  control-plane state in a managed database with your standard backups, replication, and
+  point-in-time recovery, or when you keep a very large tamper-proof history off the
+  control-plane box. Because the control plane records one change at a time, Postgres's
+  raw single-writer rate here is lower than SQLite's (it pays a network hop and a durable
+  commit per write), so the reason to choose it is the enterprise database story - HA and
+  backups - not throughput. Turn it on with `store_backend = "postgres"` and the shared
+  `[postgres]` block (one Niyam, one Postgres).
+
+If one control plane is ever not enough, you can also **run more than one, split by team
+or business unit** - the design supports independent control planes, each adding its own
+full capacity. Give the control plane enough memory, too: the tamper-proof record is also
+held in memory for fast serving and grows with volume, so size RAM for it and turn on
+record retention for long-running estates.
+
+## The SDK gate (check built into your own code)
+
+About **450 decisions per second per CPU**, and it scales cleanly across CPUs when the
+same permission is reused (up to ~4,500/sec on an 8‑CPU machine). A real agent makes far
+fewer tool calls than that, so an embedded gate is never the bottleneck.
+
+## Does it leak memory over time? No.
+
+Held under steady traffic for an extended soak while watching memory, open connections,
+and threads: on the gateway they all rise to a steady level and stop, flat, no leak. The
+tamper‑proof record is capped in memory and spills older entries to disk. The one thing
+that does grow is the central record store (it keeps everything, by design, until you set
+retention); that is the same write‑store item above, not a leak.
+
+## Sizing, in one paragraph
+
+Decide your peak AI calls per second. If you do **not** run the AI‑model safety filters,
+one modern gateway handles ~1,000-4,000 calls/sec, so a couple of them behind a load
+balancer covers most companies. If you **do** run prompt‑injection or output‑moderation
+(recommended for real use), plan for far lower per‑gateway rates (see the safety table)
+and add gateways accordingly. Run **one** control plane (plus a
+standby) per company for up to ~85 total calls/sec of live central recording; past that,
+split into several control planes by team. Give safety gateways at least 4 GB RAM.
+
+## Reproduce these numbers on your own hardware
+
+The complete test kit is in `loadtest/`: load scripts, the safety‑config switcher, a
+stand‑in provider, the SDK driver, the fleet launcher, and the memory‑soak watcher, with a
+README describing the method. Run it against your own machine types for numbers on your
+hardware. The machine counts in the kit exist to measure several gateway sizes at once; a
+real deployment is one control plane plus however many gateways your traffic needs.

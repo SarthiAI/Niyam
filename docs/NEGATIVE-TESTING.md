@@ -79,7 +79,8 @@ weaker mode. Fail closed at boot, not fail open.
 
 | Case                                              | Expected            | Result |
 |---------------------------------------------------|---------------------|--------|
-| Safety profile with no Drishti config             | refuse to start     | exits non-zero, names the missing field |
+| Safety profile with no Drishti config (embedded)  | refuse to start     | exits non-zero, names the missing field |
+| Remote safety with no `service_url`               | refuse to start     | exits non-zero, names the missing field |
 | SDK enroll against a control plane that is down   | raise               | raises, never an allow-all fallback |
 | SDK enroll when the control plane has no policy    | refuse to start     | raises, names the missing central policy |
 
@@ -94,6 +95,7 @@ Sensitive data does not reach the provider.
 | Case                                              | Expected  | Result |
 |---------------------------------------------------|-----------|--------|
 | A request containing an SSN and a card number     | redacted before egress | the upstream received the redacted text, no leak |
+| Remote safety service unreachable (`fail_closed`) | block, 422 | the call is blocked, not passed ungoverned (verified live on the Civo+A40 split) |
 
 ## Overload
 

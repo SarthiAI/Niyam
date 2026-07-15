@@ -1,0 +1,12 @@
+# Gateway nodes on Civo K3s. Stateless enforcers -> scale horizontally behind the
+# Service. Supply the enrollment config via --set-file config=<gateway.toml>.
+profile: gateway
+replicaCount: 2
+service:
+  type: ClusterIP
+persistence:
+  enabled: true
+  size: 1Gi
+resources:
+  requests: { cpu: "1", memory: "512Mi" }
+  limits: { cpu: "3", memory: "2Gi" }

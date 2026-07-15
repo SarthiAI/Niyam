@@ -1,0 +1,26 @@
+#cloud-config
+# Bootstraps a Civo Ubuntu compute instance for the P15 campaign: Docker (to run the
+# niyam image and the nginx upstream), plus the tools the harness needs. k6 is
+# installed from its official apt repo so the load generator is a native amd64 build.
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - jq
+  - iproute2
+runcmd:
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - bash -c 'echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list'
+  - curl -fsSL https://dl.k6.io/key.gpg -o /etc/apt/keyrings/k6.asc
+  - bash -c 'echo "deb [signed-by=/etc/apt/keyrings/k6.asc] https://dl.k6.io/deb stable main" > /etc/apt/sources.list.d/k6.list'
+  - apt-get update
+  - apt-get install -y docker-ce docker-ce-cli containerd.io k6
+  - systemctl enable --now docker
+  # Raise fd/conn limits so the load generator and gateway are not capped by defaults.
+  - bash -c 'echo "* soft nofile 1048576" >> /etc/security/limits.conf'
+  - bash -c 'echo "* hard nofile 1048576" >> /etc/security/limits.conf'
+  - sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+  - sysctl -w net.core.somaxconn=65535

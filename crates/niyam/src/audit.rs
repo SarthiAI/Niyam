@@ -121,13 +121,16 @@ impl AuditPlane {
         Ok(())
     }
 
-    /// The slice of the chain after `from_index`, for an incremental push. Reads the
-    /// full chain from the sink (local I/O) but serializes, verifies, and returns only
-    /// the new entries, so the network body and the signature verification are O(new).
-    /// A `from_index` of 0 (or beyond the current length after a reset) yields the
-    /// whole chain as a full (re)sync. Verification of the slice uses `verify_chain`
-    /// for a full sync and `verify_chain_from` for a genuine segment.
-    pub fn export_segment(&self, from_index: u64) -> anyhow::Result<AuditSegment> {
+    /// The slice of the chain after `from_index`, for an incremental push, capped at
+    /// `max_entries` so a single push body stays bounded even when the backlog is huge
+    /// (P15: an uncapped initial sync of a busy gateway overflowed the control-plane
+    /// body limit and 413'd, and the node could never catch up). Reads the full chain
+    /// from the sink (local I/O) but serializes, verifies, and returns only the capped
+    /// slice, so the network body and the signature verification are O(chunk). The
+    /// returned `total` is the full chain length, so the caller knows how far behind it
+    /// still is and keeps draining chunk by chunk. Verification uses `verify_chain` for
+    /// a genesis-anchored chunk and `verify_chain_from` for a mid-chain segment.
+    pub fn export_segment(&self, from_index: u64, max_entries: usize) -> anyhow::Result<AuditSegment> {
         let bytes = self.export_jsonl()?;
         let text = String::from_utf8(bytes.clone())
             .map_err(|e| anyhow::anyhow!("audit jsonl not utf8: {e}"))?;
@@ -146,27 +149,28 @@ impl AuditPlane {
                 verified: true,
             });
         }
+        let end = (start + max_entries.max(1)).min(total as usize);
         let previous_hash = if start == 0 {
             String::new()
         } else {
             entries[start - 1].entry_hash.clone()
         };
         let seg_jsonl = {
-            let mut s = lines[start..].join("\n");
+            let mut s = lines[start..end].join("\n");
             s.push('\n');
             s
         };
         let verifier = Verifier::from_bundle(&self.keypair.public_keys(), self.hybrid);
         let verified = if start == 0 {
-            verify_chain(&entries, &verifier).is_ok()
+            verify_chain(&entries[..end], &verifier).is_ok()
         } else {
-            verify_chain_from(&entries[start..], &verifier, &previous_hash).is_ok()
+            verify_chain_from(&entries[start..end], &verifier, &previous_hash).is_ok()
         };
         Ok(AuditSegment {
             from_index: start as u64,
             previous_hash,
             jsonl: seg_jsonl,
-            segment_len: total - start as u64,
+            segment_len: (end - start) as u64,
             total,
             verified,
         })

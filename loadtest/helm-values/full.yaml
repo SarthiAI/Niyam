@@ -1,0 +1,13 @@
+# Full node on Civo K3s: everything the safety profile runs plus the Marg admin
+# router mounted at /admin. Same ~1.4 GB model cache as safety -> size >= 4Gi.
+# Supply config via --set-file config=<full.toml>.
+profile: full
+replicaCount: 1
+service:
+  type: ClusterIP
+persistence:
+  enabled: true
+  size: 6Gi
+resources:
+  requests: { cpu: "2", memory: "2Gi" }
+  limits: { cpu: "4", memory: "4Gi" }

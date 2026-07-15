@@ -412,10 +412,19 @@ fn full_chain_bytes(shared: &Shared) -> Result<Vec<u8>> {
     }
 }
 
-/// Push only the audit entries the control plane does not yet hold (P13). Reads the
-/// full chain locally but serializes and verifies only the new segment, so the
-/// network body and the signature verification are O(new). The cursor advances by
-/// the centre's acknowledged `next_index`, or resets to 0 on a resync request.
+/// Entries per audit-push segment, so a large backlog drains in bounded chunks rather
+/// than one oversized body that overflows the control-plane limit (P15).
+const AUDIT_PUSH_CHUNK_ENTRIES: usize = 512;
+/// Max chunks drained per `push_once` call; the cursor persists so the next tick
+/// continues draining a very large backlog.
+const AUDIT_PUSH_MAX_CHUNKS_PER_CALL: usize = 64;
+
+/// Push only the audit entries the control plane does not yet hold (P13), in bounded
+/// chunks (P15). Reads the full chain locally once, then serializes and verifies only
+/// each new segment, so the network body and the signature verification are O(chunk).
+/// The cursor advances by the centre's acknowledged `next_index` per chunk, or resets
+/// to 0 on a resync request. Draining loops until the tail is reached, the cursor stops
+/// advancing (a rejected segment), or the per-call chunk cap is hit.
 async fn push_once(shared: &Arc<Shared>) -> Result<()> {
     if shared.chain.len() == 0 {
         return Ok(());
@@ -428,41 +437,57 @@ async fn push_once(shared: &Arc<Shared>) -> Result<()> {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let total = lines.len() as u64;
     let entries = parse_jsonl(&bytes).map_err(|e| SdkError::Audit(e.to_string()))?;
-
-    let from = shared.push_cursor.load(Ordering::Relaxed);
-    let start = if from > total { 0 } else { from } as usize;
-    if start as u64 >= total {
-        return Ok(()); // nothing new
-    }
-    let previous_hash = if start == 0 {
-        String::new()
-    } else {
-        entries[start - 1].entry_hash.clone()
-    };
     let verifier = Verifier::from_bundle(&shared.keypair.public_keys(), shared.hybrid);
-    let verified = if start == 0 {
-        verify_chain(&entries, &verifier).is_ok()
-    } else {
-        verify_chain_from(&entries[start..], &verifier, &previous_hash).is_ok()
-    };
-    let mut segment = lines[start..].join("\n");
-    segment.push('\n');
 
-    let resp = shared
-        .client
-        .push_audit(&crate::dto::AuditPushRequest {
-            jsonl: segment,
-            entry_count: total - start as u64,
-            total_entries: total,
-            from_index: start as u64,
-            previous_hash,
-            verified,
-        })
-        .await?;
-    if resp.resync {
-        shared.push_cursor.store(0, Ordering::Relaxed);
-    } else {
+    let mut chunks = 0usize;
+    loop {
+        let from = shared.push_cursor.load(Ordering::Relaxed);
+        let start = if from > total { 0 } else { from } as usize;
+        if start as u64 >= total {
+            break; // caught up to the tail
+        }
+        let end = (start + AUDIT_PUSH_CHUNK_ENTRIES).min(total as usize);
+        let previous_hash = if start == 0 {
+            String::new()
+        } else {
+            entries[start - 1].entry_hash.clone()
+        };
+        let verified = if start == 0 {
+            verify_chain(&entries[..end], &verifier).is_ok()
+        } else {
+            verify_chain_from(&entries[start..end], &verifier, &previous_hash).is_ok()
+        };
+        let mut segment = lines[start..end].join("\n");
+        segment.push('\n');
+
+        let resp = shared
+            .client
+            .push_audit(&crate::dto::AuditPushRequest {
+                jsonl: segment,
+                entry_count: (end - start) as u64,
+                total_entries: total,
+                from_index: start as u64,
+                previous_hash,
+                verified,
+            })
+            .await?;
+        chunks += 1;
+        if resp.resync {
+            shared.push_cursor.store(0, Ordering::Relaxed);
+            break; // restart from genesis on the next interval
+        }
         shared.push_cursor.store(resp.next_index, Ordering::Relaxed);
+        // Stop if the centre did not advance past the segment we just sent (a rejected
+        // or non-linking segment), so we retry next interval instead of spinning.
+        if resp.next_index <= start as u64 {
+            break;
+        }
+        if (end - start) < AUDIT_PUSH_CHUNK_ENTRIES {
+            break; // drained to the tail
+        }
+        if chunks >= AUDIT_PUSH_MAX_CHUNKS_PER_CALL {
+            break; // continue next interval
+        }
     }
     Ok(())
 }

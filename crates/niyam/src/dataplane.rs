@@ -27,10 +27,10 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 
 use crate::audit::AuditPlane;
-use crate::config::{ControlPlaneClientConfig, NiyamConfig};
+use crate::config::{ControlPlaneClientConfig, NiyamConfig, SafetyMode};
 use crate::enroll::{apply_marg_config, open_marg_store, sync_keys, ControlPlaneClient};
 use marg_storage::Storage;
-use crate::safety::SafetyEngine;
+use crate::safety::SafetyPlane;
 
 /// The largest request body the capability middleware will buffer to bind a proof
 /// and derive the action. Chat requests are far smaller; this only bounds abuse.
@@ -171,27 +171,39 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
     );
     tracing::info!(hybrid = cfg.audit.hybrid, "audit plane ready");
 
-    // 2. Safety plane (optional; needs Drishti models).
+    // 2. Safety plane (optional). Embedded loads the ONNX models in-process;
+    //    remote points a client at a shared drishti-server (P17).
     let (pre, post) = if cfg.safety.enabled {
-        let path = cfg
-            .safety
-            .drishti_config_path
-            .clone()
-            .context("safety.enabled is true but safety.drishti_config_path is not set")?;
-        // Drishti's construction uses a blocking HTTP client (model fetch) that owns
-        // its own runtime; building it inline would drop that runtime inside this
-        // async context and panic. Build it on a blocking thread instead.
-        let engine = tokio::task::spawn_blocking(move || SafetyEngine::from_config_path(&path))
-            .await
-            .context("safety plane init task panicked")?
-            .context("loading the safety plane")?;
-        tracing::info!("safety plane ready");
+        let plane = match cfg.safety.mode {
+            SafetyMode::Embedded => {
+                let path = cfg.safety.drishti_config_path.clone().context(
+                    "embedded safety enabled but safety.drishti_config_path is not set",
+                )?;
+                // Embedded Drishti construction uses a blocking HTTP client (model
+                // fetch) that owns its own runtime; building it inline would drop
+                // that runtime inside this async context and panic. Build it on a
+                // blocking thread instead. (Remote mode has no local model load,
+                // so it needs no blocking thread.)
+                tokio::task::spawn_blocking(move || SafetyPlane::embedded(&path))
+                    .await
+                    .context("safety plane init task panicked")?
+                    .context("loading the embedded safety plane")?
+            }
+            SafetyMode::Remote => {
+                SafetyPlane::remote(&cfg.safety).context("building the remote safety client")?
+            }
+        };
+        tracing::info!(mode = ?cfg.safety.mode, fail_closed = cfg.safety.fail_closed, "safety plane ready");
         (
-            Some(engine.pre_hook(cfg.safety.injection_threshold, cfg.safety.redact_pii)),
-            Some(engine.post_hook()),
+            Some(plane.pre_hook(
+                cfg.safety.injection_threshold,
+                cfg.safety.redact_pii,
+                cfg.safety.fail_closed,
+            )),
+            Some(plane.post_hook(cfg.safety.fail_closed)),
         )
     } else {
-        tracing::warn!("safety plane disabled (no Drishti models configured)");
+        tracing::warn!("safety plane disabled (no Drishti backend configured)");
         (None, None)
     };
 
@@ -218,7 +230,9 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
         // Open the node's Marg store once, on the configured backend (Postgres in
         // production, SQLite for dev). Every key sync and budget apply reuses it, and
         // it is the SAME store the gateway reads.
-        let resolved = cp.resolved_marg_store().context("resolving the Marg store config")?;
+        let resolved = cp
+            .resolved_marg_store(cfg.postgres.as_ref())
+            .context("resolving the Marg store config")?;
         let marg_store = open_marg_store(&resolved).await.context("opening the Marg store")?;
 
         let keys = client.pull_keys().await.context("pulling keys")?;
@@ -522,9 +536,21 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Push only the audit entries the centre does not yet hold (P13). `cursor` is the
-/// index of the first entry the centre still needs; it advances by the centre's
-/// acknowledged `next_index`, or resets to 0 when the centre asks for a full resync.
+/// Entries per audit-push segment. Bounds the body of a single `POST /v1/audit` so a
+/// large backlog drains in bounded chunks rather than one oversized body. At ~6 KB per
+/// hybrid-signed entry this is ~3 MB per chunk, well under the control-plane limit.
+/// (P15: an uncapped push of a busy gateway's backlog overflowed the body limit -> 413.)
+const AUDIT_PUSH_CHUNK_ENTRIES: usize = 512;
+/// Max chunks drained per `push_once` call, so one interval's push cannot run unbounded;
+/// the cursor persists, so the next tick continues draining a very large backlog.
+const AUDIT_PUSH_MAX_CHUNKS_PER_CALL: usize = 64;
+
+/// Push only the audit entries the centre does not yet hold (P13), in bounded chunks
+/// (P15). `cursor` is the index of the first entry the centre still needs; it advances
+/// by the centre's acknowledged `next_index` per chunk, or resets to 0 when the centre
+/// asks for a full resync. Draining loops until the tail is reached or the per-call
+/// chunk cap is hit (the next interval continues), so a huge backlog never becomes one
+/// oversized request.
 async fn push_once(
     client: &ControlPlaneClient,
     audit: &AuditPlane,
@@ -540,31 +566,48 @@ async fn push_once(
         sink_failures = s.sink_failures,
         "audit chain bounded-memory stats"
     );
-    let from = cursor.load(Ordering::Relaxed);
-    let seg = audit.export_segment(from)?;
-    if seg.jsonl.trim().is_empty() {
-        return Ok(()); // nothing new to push
-    }
-    let req = crate::protocol::AuditPushRequest {
-        jsonl: seg.jsonl,
-        entry_count: seg.segment_len,
-        total_entries: seg.total,
-        from_index: seg.from_index,
-        previous_hash: seg.previous_hash,
-        verified: seg.verified,
-    };
-    tracing::info!(
-        from_index = req.from_index,
-        segment_len = req.entry_count,
-        total = req.total_entries,
-        "pushing audit segment (incremental)"
-    );
-    let resp = client.push_audit(&req).await?;
-    if resp.resync {
-        tracing::info!("centre requested a full audit resync; resending from genesis next push");
-        cursor.store(0, Ordering::Relaxed);
-    } else {
+    let mut pushed_chunks = 0usize;
+    let mut pushed_entries = 0u64;
+    loop {
+        let from = cursor.load(Ordering::Relaxed);
+        let seg = audit.export_segment(from, AUDIT_PUSH_CHUNK_ENTRIES)?;
+        if seg.jsonl.trim().is_empty() {
+            break; // caught up to the tail
+        }
+        let seg_len = seg.segment_len;
+        let req = crate::protocol::AuditPushRequest {
+            jsonl: seg.jsonl,
+            entry_count: seg.segment_len,
+            total_entries: seg.total,
+            from_index: seg.from_index,
+            previous_hash: seg.previous_hash,
+            verified: seg.verified,
+        };
+        let resp = client.push_audit(&req).await?;
+        pushed_chunks += 1;
+        pushed_entries += seg_len;
+        if resp.resync {
+            tracing::info!("centre requested a full audit resync; resending from genesis next push");
+            cursor.store(0, Ordering::Relaxed);
+            break; // restart cleanly from genesis on the next interval
+        }
         cursor.store(resp.next_index, Ordering::Relaxed);
+        if !resp.ok {
+            // The centre rejected the segment (independent verification failed). Stop and
+            // let the next interval retry rather than spin on a diverged chain.
+            tracing::warn!(from_index = req.from_index, "centre rejected audit segment; will retry next interval");
+            break;
+        }
+        if seg_len < AUDIT_PUSH_CHUNK_ENTRIES as u64 {
+            break; // drained to the tail
+        }
+        if pushed_chunks >= AUDIT_PUSH_MAX_CHUNKS_PER_CALL {
+            tracing::info!(pushed_chunks, "audit push hit the per-call chunk cap; continuing next interval");
+            break;
+        }
+    }
+    if pushed_chunks > 0 {
+        tracing::info!(chunks = pushed_chunks, entries = pushed_entries, "pushed audit (chunked, incremental)");
     }
     Ok(())
 }

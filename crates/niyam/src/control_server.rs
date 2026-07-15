@@ -5,11 +5,10 @@
 //! audit; nodes cannot override policy locally. Admin surface (policy, keys,
 //! nodes, audit) is what the CLI and the P03 UI drive.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,6 +22,13 @@ use rust_embed::RustEmbed;
 use crate::config::NiyamConfig;
 use crate::control_store::{ControlStore, Node, StoredAgent, StoredEvidence, StoredRunner, StoredToken};
 use crate::protocol::*;
+
+/// Max body accepted on the node audit push (`/v1/audit`). The node chunks its push
+/// into bounded segments (see `dataplane::push_once`), so a single push is at most a
+/// few MB even for a huge backlog; this cap is generous headroom over one chunk and a
+/// defense against an oversized body. Without an explicit limit, axum's 2 MB default
+/// rejected a large initial sync with 413 and the node could never catch up (P15).
+const AUDIT_PUSH_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
 /// The web console, built at compile time and embedded into the binary. The
 /// control-plane server serves it from the same listener as the admin API, so
@@ -47,7 +53,11 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
         .control
         .clone()
         .context("mode = \"control-plane\" requires a [control] section")?;
-    let store = ControlStore::load(PathBuf::from(&control.store_path)).await?;
+    let store_cfg = cfg
+        .resolved_control_store()
+        .context("resolving the control store backend")?;
+    tracing::info!(backend = %control.store_backend, "opening control store");
+    let store = ControlStore::load(store_cfg).await?;
 
     let admin_token = control.admin_token.clone().unwrap_or_else(|| {
         let t = format!("niyam_admin_{}", uuid::Uuid::new_v4());
@@ -80,7 +90,10 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
         .route("/v1/keys", get(get_keys))
         .route("/v1/issuer", get(node_get_issuer))
         .route("/v1/revocations", get(node_get_revocations))
-        .route("/v1/audit", post(push_audit))
+        .route(
+            "/v1/audit",
+            post(push_audit).layer(DefaultBodyLimit::max(AUDIT_PUSH_BODY_LIMIT)),
+        )
         .route("/v1/admin/policy", post(set_policy).get(admin_get_policy))
         .route("/v1/admin/policy/source", post(set_policy_source).get(get_policy_source))
         .route("/v1/admin/policy/check", post(check_policy_source))
@@ -239,11 +252,14 @@ async fn push_audit(
         if !center_verified {
             tracing::warn!(node = %node.id, "full audit chain failed independent verification at the centre");
         }
+        // The node chunks its initial sync, so this may be only the FIRST segment of a
+        // fresh chain (from_index 0), not the whole chain. Store exactly what arrived and
+        // advance the cursor by that; subsequent segments append and link (P15).
         ctx.store
             .replace_audit(
                 &node.token_hash,
                 req.jsonl,
-                req.total_entries.max(req.entry_count),
+                req.entry_count,
                 req.verified,
                 center_verified,
                 last_hash,
@@ -253,7 +269,7 @@ async fn push_audit(
         return Ok(Json(AuditPushResponse {
             ok: true,
             center_verified,
-            next_index: req.total_entries.max(req.entry_count),
+            next_index: req.entry_count,
             resync: false,
         }));
     }

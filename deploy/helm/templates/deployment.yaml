@@ -4,13 +4,26 @@ metadata:
   name: niyam-{{ .Values.profile }}
   labels: { app: niyam, profile: "{{ .Values.profile }}" }
 spec:
-  replicas: 1
+  # Control is a single-writer store: keep replicaCount=1 and make it available with a
+  # replicated volume + fast reschedule, not active-active (see docs/CAPACITY.md, HA).
+  # Data-plane profiles are stateless enforcers: scale replicaCount horizontally behind
+  # the Service; they all enroll to the one control plane.
+  replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels: { app: niyam, profile: "{{ .Values.profile }}" }
   template:
     metadata:
       labels: { app: niyam, profile: "{{ .Values.profile }}" }
     spec:
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: niyam
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -25,6 +38,25 @@ spec:
             {{- end }}
           ports:
             - containerPort: {{ include "niyam.port" . }}
+          {{- if .Values.probes.enabled }}
+          # /niyam/health needs no auth and answers on both planes. A generous
+          # startupProbe covers the safety/full profiles' one-time model load
+          # (~2 minutes for the two default ONNX models) without a liveness kill;
+          # once started, liveness/readiness run on tight intervals.
+          startupProbe:
+            httpGet: { path: /niyam/health, port: {{ include "niyam.port" . }} }
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet: { path: /niyam/health, port: {{ include "niyam.port" . }} }
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /niyam/health, port: {{ include "niyam.port" . }} }
+            periodSeconds: 5
+            failureThreshold: 3
+          {{- end }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - name: state
               mountPath: /var/lib/niyam
@@ -32,6 +64,11 @@ spec:
             - name: config
               mountPath: /etc/niyam/config.toml
               subPath: config.toml
+            {{- end }}
+            {{- if .Values.margConfig }}
+            - name: marg-config
+              mountPath: /etc/niyam/node.marg.toml
+              subPath: node.marg.toml
             {{- end }}
       volumes:
         - name: state
@@ -43,6 +80,10 @@ spec:
         {{- if .Values.config }}
         - name: config
           configMap: { name: niyam-{{ .Values.profile }}-config }
+        {{- end }}
+        {{- if .Values.margConfig }}
+        - name: marg-config
+          configMap: { name: niyam-{{ .Values.profile }}-marg }
         {{- end }}
 ---
 apiVersion: v1
@@ -64,6 +105,16 @@ metadata:
 data:
   config.toml: |-
 {{ .Values.config | indent 4 }}
+{{- end }}
+{{- if .Values.margConfig }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: niyam-{{ .Values.profile }}-marg
+data:
+  node.marg.toml: |-
+{{ .Values.margConfig | indent 4 }}
 {{- end }}
 {{- if .Values.persistence.enabled }}
 ---

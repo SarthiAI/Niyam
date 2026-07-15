@@ -7,7 +7,9 @@ profile = "control"
 
 [control]
 bind = "0.0.0.0:9090"
-store_path = "/var/lib/niyam/control-state.json"
+# "sqlite" (default, a file) or "postgres" (large fleets; uses a shared [postgres] block).
+store_backend = "sqlite"
+store_path = "/var/lib/niyam/control-state.db"
 issuer_keypair_path = "/var/lib/niyam/issuer-keypair.bin"
 # CHANGE these before any real use (or inject via env and omit here).
 admin_token = "CHANGE_ME_admin_token"
