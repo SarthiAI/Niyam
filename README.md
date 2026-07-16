@@ -328,12 +328,23 @@ The same binary serves every role. Pick a profile with `--profile`:
 Every release ships one tested-together set of artifacts (`niyam bom` prints the exact pinned
 versions). See [`CHANGELOG.md`](CHANGELOG.md) for what is in each release.
 
+- **Docker** (the fastest way to run a node), from Docker Hub as `sarthiai/niyam` (CPU) and
+  `sarthiai/niyam:latest-gpu` (the GPU safety-server). Run a control plane, with the console and
+  admin API on `:9090`:
+  ```bash
+  docker run -p 9090:9090 sarthiai/niyam \
+    run --profile control --config /etc/niyam/profiles/control.toml
+  ```
+  Change the admin and enrollment tokens in that config before real use, and pin a version tag
+  (`sarthiai/niyam:0.1.0`) in production. Or `docker compose up` in [`deploy/`](deploy/) to bring
+  up a control plane plus a governed node together. Models are not baked in; a safety node
+  fetches and verifies them at run time.
 - **The `niyam` binary.** Download the archive for your OS and CPU from the
   [Releases page](https://github.com/SarthiAI/Niyam/releases), unpack it, and run `./niyam`.
-  Prebuilt for macOS (Apple silicon and Intel), Linux (x86_64 and aarch64), and Windows (x86_64
-  and aarch64). The archive includes the profile templates and `provision-models.sh`; the
-  `safety` and `full` profiles need the ONNX runtime and models, which that script fetches
-  (control and gateway need neither).
+  Prebuilt for macOS (Apple silicon), Linux (x86_64 and aarch64), and Windows (x86_64). The
+  archive includes the profile templates and `provision-models.sh`; the `safety` and `full`
+  profiles need the ONNX runtime and models, which that script fetches (control and gateway
+  need neither).
 - **The SDK**, to embed the gate in your own agent code:
   - Python: `pip install niyam-sdk`
   - Node: `npm install niyam-sdk`
@@ -374,3 +385,11 @@ across the workspace, checked by a coherence gate on every release.
 
 Elastic License 2.0 (`LicenseRef-Elastic-2.0`). See [`LICENSE`](LICENSE). Self-hosted use;
 your data and audit never leave your infrastructure.
+
+---
+
+<div align="center">
+
+Designed, developed, and maintained by <a href="https://www.linkedin.com/in/chirotpal/" target="_blank">Chirotpal</a>
+
+</div>

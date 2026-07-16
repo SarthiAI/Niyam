@@ -56,11 +56,11 @@ to CPU. See [`docs/CAPACITY.md`](docs/CAPACITY.md).
 
 ### Artifacts
 
-- Static `niyam` binaries for macOS (Apple silicon and Intel), Linux (x86_64 and aarch64),
-  and Windows (x86_64 and aarch64).
-- The Python wheel (`niyam`) and the Node addon (`niyam`).
-- The GPU safety-server Docker recipe (`deploy/Dockerfile.gpu`); Niyam is self-hosted, so you
-  build and push it to your own registry.
+- Static `niyam` binaries for macOS (Apple silicon), Linux (x86_64 and aarch64), and
+  Windows (x86_64).
+- Docker images on Docker Hub: `sarthiai/niyam` (CPU) and `sarthiai/niyam:0.1.0-gpu` (the GPU
+  safety-server). Models are not baked in; a node fetches them at run time.
+- The unified SDK: the Python wheel and the Node addon, both published as `niyam-sdk`.
 
 ### Pinned pieces (this train)
 

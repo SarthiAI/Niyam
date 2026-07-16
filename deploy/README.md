@@ -41,6 +41,16 @@ scripts/check-coherence.sh Cargo.lock   # one resolved Kavach line, or fail
 
 ## Docker
 
+The official image is on Docker Hub (`sarthiai/niyam`, CPU ~200 MB), so you can run it directly.
+A control plane, with the console and admin API on `:9090`:
+
+```
+docker run -p 9090:9090 sarthiai/niyam run --profile control --config /etc/niyam/profiles/control.toml
+```
+
+Pin a version tag (`sarthiai/niyam:0.1.0`) for reproducible production deploys. Or bring up a
+control plane plus a governed node with compose:
+
 ```
 cd deploy
 docker compose up --build            # control plane + a full-profile node, enrolled
@@ -96,22 +106,22 @@ table instead of rewriting a file, which lifts the central write ceiling (see
 
 ## Cross-OS binaries
 
-The release pipeline (`.github/workflows/release.yml`) cross-compiles the static
-`niyam` binary for all six targets on tag push:
+The release pipeline (`.github/workflows/release.yml`) builds the `niyam` binary for four
+targets on tag push. It is glibc-dynamic, not fully-static musl: the ONNX runtime is
+`dlopen`ed, so a static binary cannot load it (ADR-016).
 
-- `aarch64-apple-darwin`, `x86_64-apple-darwin`
-- `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (fully static)
-- `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`
+- `aarch64-apple-darwin` (macOS Apple silicon)
+- `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`
+- `x86_64-pc-windows-msvc`
 
-and builds the SDK wheels + Node addons in the same run. Reproduce one target
-locally:
+The same run builds the SDK wheels + Node addons and the CPU + GPU Docker images. Reproduce
+one binary target locally:
 
 ```
 scripts/build-release.sh aarch64-apple-darwin
 ```
 
-(CI hosts carry the musl/mingw cross-toolchains; a single dev host builds its own
-native target.)
+(CI carries the Linux-aarch64 cross toolchain; a single dev host builds its own native target.)
 
 ## Content safety: the ONNX runtime and the model cache (safety / full profiles)
 
@@ -208,14 +218,10 @@ plugins), and the base is an NVIDIA CUDA 12.4 + cuDNN 9 runtime image. All versi
 pinned + sha256-verified in `version-train.toml` (`[external.onnx_runtime_gpu]`). The
 image **builds without a GPU** (the ONNX runtime is load-dynamic); only the RUN needs one.
 
-Build and push it to your own registry (Niyam is self-hosted, so there is no central
-registry). The build also runs the coherence gate and a `bom` smoke:
-
-```bash
-scripts/build-gpu-image.sh                 # -> niyam:<version>-gpu
-docker tag niyam:0.1.0-gpu <registry>/niyam:0.1.0-gpu
-docker push <registry>/niyam:0.1.0-gpu
-```
+The official image is on Docker Hub as `sarthiai/niyam:<version>-gpu`, so most operators
+just pull it. To build your own instead (air-gapped, a private mirror, or a patch),
+`scripts/build-gpu-image.sh` runs the coherence gate + a `bom` smoke and produces
+`niyam:<version>-gpu`, which you tag and push to your registry.
 
 Run it on a GPU host with the NVIDIA container toolkit:
 
@@ -223,7 +229,7 @@ Run it on a GPU host with the NVIDIA container toolkit:
 docker run --gpus all -p 8443:8443 \
   -e DRISHTI_TOKEN=... \
   -v /path/to/models:/var/lib/niyam/drishti-models \
-  <registry>/niyam:0.1.0-gpu \
+  sarthiai/niyam:latest-gpu \
   run --profile safety-server --config /etc/niyam/profiles/safety-server-gpu.toml
 ```
 
@@ -234,12 +240,12 @@ The baked `safety-server-gpu.toml` + `drishti-gpu.toml` set `execution_provider 
 
 ```bash
 helm install niyam-safety ./deploy/helm -f deploy/helm/values-safety-server-gpu.yaml \
-  --set image.repository=<registry>/niyam --set image.tag=0.1.0-gpu
+  --set image.repository=sarthiai/niyam --set image.tag=latest-gpu
 ```
 
-`release.yml`'s `gpu-image` job builds + smoke-tests this image every release (no push;
-you push to your own registry). The on-GPU run, remote-gateway parity, and throughput are
-re-validated on real hardware in the consolidated cloud pass.
+`release.yml`'s `docker-images` job builds + smoke-tests both images every run and pushes
+them to Docker Hub on a version tag. The on-GPU run, remote-gateway parity, and throughput
+are re-validated on real hardware in the consolidated cloud pass.
 
 **Embedded on a GPU instead.** To run the *in-process* models on a GPU (no separate
 service), build with the `gpu` feature (`cargo build -p niyam --features gpu`, links the

@@ -34,11 +34,9 @@ jobs:
       matrix:
         include:
           - { os: macos-14,      target: aarch64-apple-darwin,        cross: false }
-          - { os: macos-13,      target: x86_64-apple-darwin,         cross: false }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu,    cross: false }
           - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu,   cross: true  }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,     cross: false }
-          - { os: windows-latest, target: aarch64-pc-windows-msvc,    cross: true  }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -94,7 +92,6 @@ jobs:
       matrix:
         include:
           - { os: macos-14,       target: aarch64-apple-darwin }
-          - { os: macos-13,       target: x86_64-apple-darwin }
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-latest,  target: aarch64-unknown-linux-gnu }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
@@ -127,7 +124,6 @@ jobs:
       matrix:
         include:
           - { os: macos-14,       target: aarch64-apple-darwin }
-          - { os: macos-13,       target: x86_64-apple-darwin }
           - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     steps:
@@ -151,36 +147,58 @@ jobs:
           name: niyam-node-${{ matrix.target }}
           path: crates/niyam-sdk-node/*.node
 
-  gpu-image:
-    name: gpu safety-server image
+  docker-images:
+    name: docker images (sarthiai/niyam, amd64)
     needs: coherence
     runs-on: ubuntu-latest
-    # The GPU image BUILDS with no GPU (onnxruntime is load-dynamic; only the RUN
-    # needs a GPU). We build + smoke-test it here so the Dockerfile and the pinned
-    # CUDA onnxruntime stay valid every release. Niyam is self-hosted, so we do NOT
-    # push to a central registry: the operator builds/pushes to their own with
-    # scripts/build-gpu-image.sh (or reuses this Dockerfile). The GPU RUN + parity +
-    # throughput are validated on real hardware in P24 (one RunPod session).
+    # One CPU image (~200 MB) and one GPU safety-server image (large: it carries the
+    # CUDA + cuDNN runtime base). Both BUILD with no GPU (onnxruntime is load-dynamic;
+    # only the GPU RUN needs a card) and are smoke-tested here every run, so the
+    # Dockerfiles + pinned ONNX runtimes stay valid. On a version tag they are pushed to
+    # Docker Hub as sarthiai/niyam (CPU) and sarthiai/niyam:<v>-gpu (GPU). Models are
+    # never baked in; each node fetches + sha256-verifies them at run time. linux/amd64
+    # only: an arm64 image would need slow QEMU emulation, and the arm64 binary already
+    # ships from Releases for the rare arm64 host.
     steps:
       - uses: actions/checkout@v4
-      - name: Build the GPU image (linux/amd64)
-        run: docker build --platform linux/amd64 -f deploy/Dockerfile.gpu -t niyam-gpu:ci .
-      - name: Smoke - version train embedded
-        run: docker run --rm niyam-gpu:ci bom
-      - name: Smoke - binary runs
-        run: docker run --rm niyam-gpu:ci run --help
+      - name: Build CPU + GPU images (linux/amd64)
+        run: |
+          docker build --platform linux/amd64 -f deploy/Dockerfile     -t niyam:cpu .
+          docker build --platform linux/amd64 -f deploy/Dockerfile.gpu -t niyam:gpu .
+      - name: Smoke both images (bom + run --help)
+        run: |
+          docker run --rm niyam:cpu bom >/dev/null && docker run --rm niyam:cpu run --help >/dev/null
+          docker run --rm niyam:gpu bom >/dev/null && docker run --rm niyam:gpu run --help >/dev/null
+      - name: Push to Docker Hub (version tag only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          V="${GITHUB_REF_NAME#v}"
+          docker tag niyam:cpu sarthiai/niyam:"$V"
+          docker tag niyam:cpu sarthiai/niyam:latest
+          docker tag niyam:gpu sarthiai/niyam:"$V"-gpu
+          docker tag niyam:gpu sarthiai/niyam:latest-gpu
+          docker push sarthiai/niyam:"$V"
+          docker push sarthiai/niyam:latest
+          docker push sarthiai/niyam:"$V"-gpu
+          docker push sarthiai/niyam:latest-gpu
 
   # ── publish (only on a version tag; builds above run on every tag and dispatch) ──
-  # These require the operator to have configured the remote + credentials once:
+  # These require the credentials to be configured once:
   #   - GitHub Releases: uses the built-in GITHUB_TOKEN (contents: write).
   #   - PyPI: a Trusted Publisher on pypi.org for project `niyam-sdk` with environment
   #     name `pypi-niyam-sdk` (one Python package, so no per-project tuple clash). OIDC,
   #     no stored token.
-  #   - npm: an automation token in the NPM_TOKEN secret with publish rights to the `niyam` package.
+  #   - npm: an automation token in the NPM_TOKEN secret with publish rights to `niyam-sdk`.
+  #   - Docker Hub (handled in the docker-images job above): the repo sarthiai/niyam plus
+  #     DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets.
 
   github-release:
     name: github release (binaries + wheels)
-    needs: [binary, python-sdk, node-sdk, gpu-image]
+    needs: [binary, python-sdk, node-sdk, docker-images]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -251,6 +269,6 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   # A published release is the union of the jobs above: the coherence gate, one binary
-  # per OS/arch, the Python wheels, the Node addons, and the GPU safety-server image
-  # (built + smoked here; pushed to the operator's own registry), all from one coherent
-  # run; then the release + PyPI + npm publish, gated on a `v*` tag.
+  # per OS/arch, the Python wheels, the Node addons, and the CPU + GPU Docker images, all
+  # from one coherent run; then the GitHub Release + PyPI + npm + Docker Hub publish,
+  # gated on a `v*` tag.
