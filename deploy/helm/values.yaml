@@ -16,6 +16,11 @@ replicaCount: 1
 # Mounted as /etc/niyam/config.toml. Leave empty to use the baked /etc/niyam/profiles/<profile>.toml.
 config: ""
 
+# Use a specific baked profile config path instead of the default
+# /etc/niyam/profiles/<profile>.toml. Used by the GPU safety-server to select the
+# baked safety-server-gpu.toml (P22). Leave empty for the default.
+configPathOverride: ""
+
 # For data-plane profiles (gateway/safety/full): the Marg config, mounted as
 # /etc/niyam/node.marg.toml. Point the profile config's `gateway.marg_config_path`
 # at that path. Leave empty to use the baked profile Marg config.
@@ -28,6 +33,18 @@ env:
 service:
   # 9090 for control, 8080 for data-plane profiles (auto-selected below).
   type: ClusterIP
+
+# Prometheus metrics (P20, ADR-027). The niyam config's [metrics] block must ALSO be
+# enabled (the baked profile configs bind 0.0.0.0:9091); this exposes the port and,
+# optionally, a ServiceMonitor for the Prometheus Operator.
+metrics:
+  enabled: true
+  port: 9091
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    # Extra labels so your Prometheus Operator's serviceMonitorSelector matches this.
+    labels: {}
 
 persistence:
   enabled: true

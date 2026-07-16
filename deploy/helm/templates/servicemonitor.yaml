@@ -1,0 +1,21 @@
+{{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor.enabled }}
+# Prometheus Operator ServiceMonitor (P20, ADR-027). Requires the monitoring.coreos.com
+# CRDs. Scrapes the `metrics` port of the niyam Service.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: niyam-{{ .Values.profile }}
+  labels:
+    app: niyam
+    profile: "{{ .Values.profile }}"
+    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels: { app: niyam, profile: "{{ .Values.profile }}" }
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+{{- end }}

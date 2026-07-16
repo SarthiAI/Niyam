@@ -33,7 +33,7 @@ still verifies from genesis.
 ## Python
 
 ```
-pip install niyam
+pip install niyam-sdk
 ```
 
 ```python
@@ -78,11 +78,11 @@ gw = niyam.Gateway("http://gateway.internal:8080", client_key)
 ## Node
 
 ```
-npm install @niyam/sdk
+npm install niyam-sdk
 ```
 
 ```js
-const { GovernedGate, Gateway, inspectToken } = require('@niyam/sdk')
+const { GovernedGate, Gateway, inspectToken } = require('niyam-sdk')
 
 const gate = GovernedGate.enroll(
   'http://127.0.0.1:9090',

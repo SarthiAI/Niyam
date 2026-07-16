@@ -72,6 +72,14 @@ jobs:
             'The control and gateway profiles need none of this. Pins: niyam bom.' \
             > "dist/$out/SAFETY.txt"
           (cd dist && tar czf "$out.tar.gz" "$out")
+      - name: Smoke (native only) - boots and prints its bom
+        if: matrix.cross == false
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/niyam"
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          "$bin" bom | grep -q 'version = "0.1.0"'
+          "$bin" run --help >/dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: niyam-${{ matrix.target }}
@@ -98,6 +106,13 @@ jobs:
           args: --release -m crates/niyam-sdk-python/Cargo.toml --out dist -i python3.9
           target: ${{ matrix.target }}
           manylinux: auto
+      - name: Smoke (native arch only) - the wheel installs and imports
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-index --find-links dist niyam-sdk
+          python -c "import niyam; print('niyam wheel import OK')"
       - uses: actions/upload-artifact@v4
         with:
           name: niyam-wheel-${{ matrix.target }}
@@ -128,10 +143,114 @@ jobs:
         run: |
           npm install
           npm run build -- --target ${{ matrix.target }}
+      - name: Smoke - the addon loads
+        working-directory: crates/niyam-sdk-node
+        run: node -e "require('./index.js'); console.log('niyam node addon load OK')"
       - uses: actions/upload-artifact@v4
         with:
           name: niyam-node-${{ matrix.target }}
           path: crates/niyam-sdk-node/*.node
 
-  # A published release is the union of the jobs above: one binary per OS/arch, the
-  # Python wheels, and the Node addons, all from this single coherent run.
+  gpu-image:
+    name: gpu safety-server image
+    needs: coherence
+    runs-on: ubuntu-latest
+    # The GPU image BUILDS with no GPU (onnxruntime is load-dynamic; only the RUN
+    # needs a GPU). We build + smoke-test it here so the Dockerfile and the pinned
+    # CUDA onnxruntime stay valid every release. Niyam is self-hosted, so we do NOT
+    # push to a central registry: the operator builds/pushes to their own with
+    # scripts/build-gpu-image.sh (or reuses this Dockerfile). The GPU RUN + parity +
+    # throughput are validated on real hardware in P24 (one RunPod session).
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the GPU image (linux/amd64)
+        run: docker build --platform linux/amd64 -f deploy/Dockerfile.gpu -t niyam-gpu:ci .
+      - name: Smoke - version train embedded
+        run: docker run --rm niyam-gpu:ci bom
+      - name: Smoke - binary runs
+        run: docker run --rm niyam-gpu:ci run --help
+
+  # ── publish (only on a version tag; builds above run on every tag and dispatch) ──
+  # These require the operator to have configured the remote + credentials once:
+  #   - GitHub Releases: uses the built-in GITHUB_TOKEN (contents: write).
+  #   - PyPI: a Trusted Publisher on pypi.org for project `niyam-sdk` with environment
+  #     name `pypi-niyam-sdk` (one Python package, so no per-project tuple clash). OIDC,
+  #     no stored token.
+  #   - npm: an automation token in the NPM_TOKEN secret with publish rights to the `niyam` package.
+
+  github-release:
+    name: github release (binaries + wheels)
+    needs: [binary, python-sdk, node-sdk, gpu-image]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: List collected artifacts
+        run: ls -R artifacts
+      - name: Publish the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Niyam ${{ github.ref_name }}
+          body_path: CHANGELOG.md
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.whl
+
+  publish-pypi:
+    name: publish the Python wheel to PyPI
+    needs: python-sdk
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-niyam-sdk
+      url: https://pypi.org/project/niyam-sdk/
+    permissions:
+      id-token: write   # OIDC for the PyPI Trusted Publisher; no stored token
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: niyam-wheel-*
+          path: dist
+          merge-multiple: true
+      - run: ls -R dist
+      - name: Publish to PyPI (trusted publisher)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  publish-npm:
+    name: publish niyam-sdk to npm
+    needs: node-sdk
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4   # brings the committed index.js + index.d.ts + package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org
+      - name: Gather every platform's prebuilt addon into the package
+        uses: actions/download-artifact@v4
+        with:
+          pattern: niyam-node-*
+          path: crates/niyam-sdk-node
+          merge-multiple: true
+      - name: Publish (all platform binaries bundled in one package)
+        working-directory: crates/niyam-sdk-node
+        run: |
+          ls *.node
+          npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  # A published release is the union of the jobs above: the coherence gate, one binary
+  # per OS/arch, the Python wheels, the Node addons, and the GPU safety-server image
+  # (built + smoked here; pushed to the operator's own registry), all from one coherent
+  # run; then the release + PyPI + npm publish, gated on a `v*` tag.

@@ -19,6 +19,9 @@ fn default_control_bind() -> String {
 fn default_safety_server_bind() -> String {
     "0.0.0.0:8443".to_string()
 }
+fn default_metrics_bind() -> String {
+    "127.0.0.1:9091".to_string()
+}
 fn default_true() -> bool {
     true
 }
@@ -73,7 +76,7 @@ impl Profile {
             "full" => Ok(Self::Full),
             "safety-server" | "safety_server" => Ok(Self::SafetyServer),
             "gate" => anyhow::bail!(
-                "the 'gate' profile is the embedded niyam-sdk (Python: `pip install niyam`, Node: `@niyam/sdk`), not a binary run"
+                "the 'gate' profile is the embedded niyam-sdk (Python: `pip install niyam-sdk`, Node: `niyam-sdk`), not a binary run"
             ),
             other => anyhow::bail!(
                 "unknown profile '{other}' (expected: control, gateway, safety, full, safety-server; gate = the SDK)"
@@ -121,6 +124,27 @@ pub struct NiyamConfig {
     /// draws from here. Never a per-component Postgres.
     #[serde(default)]
     pub postgres: Option<PostgresConfig>,
+    /// Prometheus metrics surface (P20, ADR-027). Off by default; when enabled it
+    /// serves `GET /metrics` on its OWN bind, separate from the governed-traffic and
+    /// admin ports. Honoured by both control-plane and data-plane modes.
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+}
+
+/// The optional metrics endpoint (P20, ADR-027). Metrics are always instrumented in
+/// memory; this only controls whether they are exposed for scraping, and on which
+/// bind. The bind is deliberately separate from the AI-traffic and admin ports.
+#[derive(Debug, Deserialize, Clone)]
+pub struct MetricsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_metrics_bind")]
+    pub bind: String,
+}
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self { enabled: false, bind: default_metrics_bind() }
+    }
 }
 
 /// The single shared Postgres (ADR-025). Set once at the top level; components pick
@@ -510,6 +534,13 @@ pub struct ControlConfig {
     /// The issuer DID stamped on minted capability tokens.
     #[serde(default = "default_issuer_did")]
     pub issuer_did: String,
+    /// Seconds between reconciling the in-memory read cache from the store, for
+    /// running MORE THAN ONE control-plane instance on a shared Postgres (HA, ADR-030).
+    /// 0 (default) disables it: a single instance is authoritative for its own cache
+    /// and needs no reconcile. Set it (e.g. 5-15) on a warm standby / any HA instance
+    /// so a write on another instance becomes visible here within the interval.
+    #[serde(default)]
+    pub cache_refresh_seconds: u64,
 }
 
 fn default_issuer_keypair_path() -> String {

@@ -57,13 +57,33 @@ impl ControlPlaneClient {
         let resp: EnrollResponse = http
             .post(format!("{server}/v1/enroll"))
             .bearer_auth(&cfg.enrollment_token)
-            .json(&EnrollRequest { name: cfg.node_name.clone(), public_bundle, hybrid })
+            .json(&EnrollRequest {
+                name: cfg.node_name.clone(),
+                public_bundle,
+                hybrid,
+                protocol_version: crate::protocol::PROTOCOL_VERSION,
+            })
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
-        tracing::info!(node_id = %resp.node_id, "enrolled to control plane");
+        // Symmetric compatibility gate (ADR-028): refuse to proceed against a centre
+        // whose protocol is outside this node's supported window, rather than mis-govern.
+        if !crate::protocol::protocol_compatible(resp.protocol_version) {
+            anyhow::bail!(
+                "control plane protocol version {} is outside this node's supported range \
+                 [{}, {}]; upgrade the node or the control plane (see docs/UPGRADE.md)",
+                resp.protocol_version,
+                crate::protocol::MIN_SUPPORTED_PROTOCOL,
+                crate::protocol::PROTOCOL_VERSION
+            );
+        }
+        tracing::info!(
+            node_id = %resp.node_id,
+            protocol = resp.protocol_version,
+            "enrolled to control plane"
+        );
         Ok(Self { http, server, node_token: resp.node_token })
     }
 

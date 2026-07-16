@@ -16,6 +16,7 @@ use crate::control_backend::{
     ControlBackend, SqlxBackend, T_ADMIN, T_AGENTS, T_COMPLIANCE, T_EVIDENCE, T_FRAMEWORKS, T_KEYS,
     T_NODES, T_POLICY, T_RUNNERS, T_TOKENS,
 };
+use crate::metrics::Metrics;
 use crate::protocol::{ComplianceReportInfo, KeyRecord};
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -30,8 +31,6 @@ pub struct Node {
     pub public_bundle: String,
     #[serde(default)]
     pub hybrid: bool,
-    #[serde(default)]
-    pub audit_jsonl: String,
     #[serde(default)]
     pub audit_entries: u64,
     /// The node's own self-report.
@@ -184,12 +183,11 @@ fn to_doc<T: Serialize>(v: &T) -> anyhow::Result<String> {
     Ok(serde_json::to_string(v)?)
 }
 
-/// Serialize a node's metadata WITHOUT its audit blob (audit lives in its own
-/// append-only table, reconstructed into `audit_jsonl` on load).
+/// Serialize a node's record. The record is metadata only: the audit chain lives
+/// in its own append-only table and is served from there on demand, never held in
+/// this record (P19, ADR-026).
 fn node_meta_doc(node: &Node) -> anyhow::Result<String> {
-    let mut n = node.clone();
-    n.audit_jsonl = String::new();
-    Ok(serde_json::to_string(&n)?)
+    Ok(serde_json::to_string(node)?)
 }
 
 fn policy_doc(d: &StoreData) -> PolicyDoc {
@@ -206,14 +204,42 @@ fn policy_doc(d: &StoreData) -> PolicyDoc {
 pub struct ControlStore {
     backend: Arc<dyn ControlBackend>,
     data: RwLock<StoreData>,
+    metrics: Metrics,
 }
 
 impl ControlStore {
-    /// Open the store on the resolved backend and rebuild the in-memory state.
-    pub async fn load(store: ResolvedControlStore) -> anyhow::Result<Arc<Self>> {
+    /// Open the store on the resolved backend and rebuild the in-memory state. The
+    /// `metrics` handle counts store-write failures at the one choke point (ADR-027).
+    pub async fn load(store: ResolvedControlStore, metrics: Metrics) -> anyhow::Result<Arc<Self>> {
         let backend: Arc<dyn ControlBackend> = Arc::new(SqlxBackend::connect(&store).await?);
         let data = Self::load_all(backend.as_ref()).await?;
-        Ok(Arc::new(Self { backend, data: RwLock::new(data) }))
+        Ok(Arc::new(Self { backend, data: RwLock::new(data), metrics }))
+    }
+
+    /// A backend upsert that counts a store-write failure before re-raising, so every
+    /// write path is instrumented in one place (ADR-027).
+    async fn wupsert(&self, table: &str, key: &str, doc: &str) -> anyhow::Result<()> {
+        let r = self.backend.upsert(table, key, doc).await;
+        if r.is_err() {
+            self.metrics.store_write_errors_total.inc();
+        }
+        r
+    }
+
+    async fn wreplace_audit(&self, node_id: &str, jsonl: &str) -> anyhow::Result<()> {
+        let r = self.backend.replace_audit(node_id, jsonl).await;
+        if r.is_err() {
+            self.metrics.store_write_errors_total.inc();
+        }
+        r
+    }
+
+    async fn wappend_audit_segment(&self, node_id: &str, seq: i64, jsonl: &str) -> anyhow::Result<()> {
+        let r = self.backend.append_audit_segment(node_id, seq, jsonl).await;
+        if r.is_err() {
+            self.metrics.store_write_errors_total.inc();
+        }
+        r
     }
 
     async fn load_all(b: &dyn ControlBackend) -> anyhow::Result<StoreData> {
@@ -222,11 +248,9 @@ impl ControlStore {
             let n: Node = serde_json::from_str(&doc)?;
             d.nodes.insert(n.id.clone(), n);
         }
-        for (node_id, jsonl) in b.load_audit_all().await? {
-            if let Some(n) = d.nodes.get_mut(&node_id) {
-                n.audit_jsonl = jsonl;
-            }
-        }
+        // Audit is NOT loaded into RAM: node records carry only metadata (entry
+        // count, last hash, verified flags), and the audit chain is served from the
+        // append-only table on demand (P19, ADR-026).
         for doc in b.load_docs(T_KEYS).await? {
             d.keys.push(serde_json::from_str(&doc)?);
         }
@@ -268,8 +292,34 @@ impl ControlStore {
 
     pub async fn register_node(&self, node: Node) -> anyhow::Result<()> {
         let mut data = self.data.write().await;
-        self.backend.upsert(T_NODES, &node.id, &node_meta_doc(&node)?).await?;
+        self.wupsert(T_NODES, &node.id, &node_meta_doc(&node)?).await?;
         data.nodes.insert(node.id.clone(), node);
+        self.metrics.nodes_total.set(data.nodes.len() as i64);
+        Ok(())
+    }
+
+    /// Set the registered-node gauge from the current in-memory count (called at
+    /// startup so a restart reports the loaded fleet size, ADR-027).
+    pub async fn refresh_node_gauge(&self) {
+        let n = self.data.read().await.nodes.len();
+        self.metrics.nodes_total.set(n as i64);
+    }
+
+    /// Reload the in-memory read cache from the store, so a control-plane instance
+    /// sees writes made by ANOTHER instance sharing the same Postgres (HA, ADR-030).
+    /// The store is the source of truth (every write is write-through). Held under the
+    /// data write lock across the reload so it never races a concurrent local write
+    /// (no lost update); the brief read-pause is bounded by the store read and only
+    /// happens every `cache_refresh_seconds`. Audit blobs are NOT loaded (P19); only
+    /// entity state + node metadata are reconciled. A no-op for a single instance
+    /// (leave `cache_refresh_seconds = 0`).
+    pub async fn reconcile_from_store(&self) -> anyhow::Result<()> {
+        let mut data = self.data.write().await;
+        let fresh = Self::load_all(self.backend.as_ref()).await?;
+        *data = fresh;
+        let n = data.nodes.len();
+        drop(data);
+        self.metrics.nodes_total.set(n as i64);
         Ok(())
     }
 
@@ -283,7 +333,7 @@ impl ControlStore {
         let mut doc = policy_doc(&data);
         doc.policy_toml = toml.clone();
         doc.policy_version = version.clone();
-        self.backend.upsert(T_POLICY, "current", &to_doc(&doc)?).await?;
+        self.wupsert(T_POLICY, "current", &to_doc(&doc)?).await?;
         data.policy_toml = toml;
         data.policy_version = version;
         Ok(())
@@ -315,7 +365,7 @@ impl ControlStore {
             policy_marg_toml: marg_toml.clone(),
             policy_marg_version: marg_version.clone(),
         };
-        self.backend.upsert(T_POLICY, "current", &to_doc(&doc)?).await?;
+        self.wupsert(T_POLICY, "current", &to_doc(&doc)?).await?;
         data.policy_source = source;
         data.policy_toml = compiled_toml;
         data.policy_version = version;
@@ -344,7 +394,7 @@ impl ControlStore {
 
     pub async fn add_key(&self, key: KeyRecord) -> anyhow::Result<()> {
         let mut data = self.data.write().await;
-        self.backend.upsert(T_KEYS, &key.id, &to_doc(&key)?).await?;
+        self.wupsert(T_KEYS, &key.id, &to_doc(&key)?).await?;
         data.keys.push(key);
         Ok(())
     }
@@ -362,7 +412,7 @@ impl ControlStore {
         };
         let mut rec = data.keys[idx].clone();
         rec.revoked = true;
-        self.backend.upsert(T_KEYS, &rec.id, &to_doc(&rec)?).await?;
+        self.wupsert(T_KEYS, &rec.id, &to_doc(&rec)?).await?;
         data.keys[idx] = rec;
         Ok(true)
     }
@@ -387,16 +437,15 @@ impl ControlStore {
         else {
             return Ok(false);
         };
-        self.backend.replace_audit(&node_id, &jsonl).await?;
+        self.wreplace_audit(&node_id, &jsonl).await?;
         let node = data.nodes.get_mut(&node_id).expect("node just found");
-        node.audit_jsonl = jsonl;
         node.audit_entries = entry_count;
         node.audit_verified = node_verified;
         node.audit_center_verified = center_verified;
         node.audit_last_hash = last_hash;
         node.last_seen = Some(now);
         let meta = node_meta_doc(node)?;
-        self.backend.upsert(T_NODES, &node_id, &meta).await?;
+        self.wupsert(T_NODES, &node_id, &meta).await?;
         Ok(true)
     }
 
@@ -424,19 +473,15 @@ impl ControlStore {
         };
         // Durable append first (O(added), its own table), then node metadata.
         let seq = self.backend.max_audit_seq(&node_id).await? + 1;
-        self.backend.append_audit_segment(&node_id, seq, segment_jsonl).await?;
+        self.wappend_audit_segment(&node_id, seq, segment_jsonl).await?;
         let node = data.nodes.get_mut(&node_id).expect("node just found");
-        if !node.audit_jsonl.is_empty() && !node.audit_jsonl.ends_with('\n') {
-            node.audit_jsonl.push('\n');
-        }
-        node.audit_jsonl.push_str(segment_jsonl);
         node.audit_entries += added;
         node.audit_verified = node_verified;
         node.audit_center_verified = center_verified;
         node.audit_last_hash = last_hash;
         node.last_seen = Some(now);
         let meta = node_meta_doc(node)?;
-        self.backend.upsert(T_NODES, &node_id, &meta).await?;
+        self.wupsert(T_NODES, &node_id, &meta).await?;
         Ok(true)
     }
 
@@ -457,7 +502,7 @@ impl ControlStore {
         node.audit_center_verified = false;
         node.last_seen = Some(now);
         let meta = node_meta_doc(node)?;
-        self.backend.upsert(T_NODES, &node_id, &meta).await?;
+        self.wupsert(T_NODES, &node_id, &meta).await?;
         Ok(true)
     }
 
@@ -465,6 +510,13 @@ impl ControlStore {
         let mut v: Vec<Node> = self.data.read().await.nodes.values().cloned().collect();
         v.sort_by(|a, b| a.enrolled_at.cmp(&b.enrolled_at));
         v
+    }
+
+    /// One node's full audit chain (JSONL), read from the append-only segment table
+    /// on demand. The control plane no longer holds this in RAM; a read path loads
+    /// only the chains it needs to serve (P19, ADR-026).
+    pub async fn node_audit(&self, node_id: &str) -> anyhow::Result<String> {
+        self.backend.load_audit_node(node_id).await
     }
 
     pub async fn admin_actions(&self) -> Vec<AdminAction> {
@@ -475,7 +527,7 @@ impl ControlStore {
 
     pub async fn add_agent(&self, agent: StoredAgent) -> anyhow::Result<()> {
         let mut data = self.data.write().await;
-        self.backend.upsert(T_AGENTS, &agent.did, &to_doc(&agent)?).await?;
+        self.wupsert(T_AGENTS, &agent.did, &to_doc(&agent)?).await?;
         data.agents.insert(agent.did.clone(), agent);
         Ok(())
     }
@@ -492,7 +544,7 @@ impl ControlStore {
 
     pub async fn add_token(&self, token: StoredToken) -> anyhow::Result<()> {
         let mut data = self.data.write().await;
-        self.backend.upsert(T_TOKENS, &token.token_id, &to_doc(&token)?).await?;
+        self.wupsert(T_TOKENS, &token.token_id, &to_doc(&token)?).await?;
         data.tokens.push(token);
         Ok(())
     }
@@ -521,7 +573,7 @@ impl ControlStore {
         };
         let mut rec = data.tokens[idx].clone();
         rec.revoked = true;
-        self.backend.upsert(T_TOKENS, &rec.token_id, &to_doc(&rec)?).await?;
+        self.wupsert(T_TOKENS, &rec.token_id, &to_doc(&rec)?).await?;
         data.tokens[idx] = rec;
         Ok(true)
     }
@@ -530,7 +582,7 @@ impl ControlStore {
 
     pub async fn add_evidence(&self, evidence: StoredEvidence) -> anyhow::Result<()> {
         let mut data = self.data.write().await;
-        self.backend.upsert(T_EVIDENCE, &evidence.run_id, &to_doc(&evidence)?).await?;
+        self.wupsert(T_EVIDENCE, &evidence.run_id, &to_doc(&evidence)?).await?;
         data.evidence.push(evidence);
         Ok(())
     }
@@ -545,7 +597,7 @@ impl ControlStore {
 
     pub async fn add_compliance_report(&self, report: ComplianceReportInfo) -> anyhow::Result<()> {
         let mut data = self.data.write().await;
-        self.backend.upsert(T_COMPLIANCE, &report.bundle_id, &to_doc(&report)?).await?;
+        self.wupsert(T_COMPLIANCE, &report.bundle_id, &to_doc(&report)?).await?;
         data.compliance_reports.push(report);
         Ok(())
     }
@@ -558,7 +610,7 @@ impl ControlStore {
 
     pub async fn add_runner(&self, runner: StoredRunner) -> anyhow::Result<()> {
         let mut data = self.data.write().await;
-        self.backend.upsert(T_RUNNERS, &runner.id, &to_doc(&runner)?).await?;
+        self.wupsert(T_RUNNERS, &runner.id, &to_doc(&runner)?).await?;
         data.runners.insert(runner.id.clone(), runner);
         Ok(())
     }
@@ -587,7 +639,7 @@ impl ControlStore {
             return Ok(false);
         };
         rec.revoked = true;
-        self.backend.upsert(T_RUNNERS, &rec.id, &to_doc(&rec)?).await?;
+        self.wupsert(T_RUNNERS, &rec.id, &to_doc(&rec)?).await?;
         data.runners.insert(id.to_string(), rec);
         Ok(true)
     }
@@ -595,7 +647,7 @@ impl ControlStore {
     /// Add or replace a custom framework (matched by id).
     pub async fn add_custom_framework(&self, fw: pramana::Framework) -> anyhow::Result<()> {
         let mut data = self.data.write().await;
-        self.backend.upsert(T_FRAMEWORKS, &fw.id, &to_doc(&fw)?).await?;
+        self.wupsert(T_FRAMEWORKS, &fw.id, &to_doc(&fw)?).await?;
         data.custom_frameworks.retain(|f| f.id != fw.id);
         data.custom_frameworks.push(fw);
         Ok(())
@@ -613,7 +665,7 @@ impl ControlStore {
             detail: detail.to_string(),
         };
         let key = uuid::Uuid::new_v4().to_string();
-        self.backend.upsert(T_ADMIN, &key, &to_doc(&entry)?).await?;
+        self.wupsert(T_ADMIN, &key, &to_doc(&entry)?).await?;
         data.admin_actions.push(entry);
         Ok(())
     }

@@ -1,0 +1,35 @@
+# Example Prometheus scrape + rules config for Niyam (P20, ADR-027).
+#
+# Point Prometheus at each Niyam metrics endpoint (default bind :9091, separate from
+# the AI-traffic and admin ports). Enable metrics in each niyam config:
+#
+#   [metrics]
+#   enabled = true
+#   bind = "0.0.0.0:9091"
+#
+# then run:  prometheus --config.file=prometheus-scrape.yml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: niyam-control
+    static_configs:
+      - targets: ["control-plane-host:9091"]
+        labels: { plane: control }
+
+  - job_name: niyam-gateways
+    static_configs:
+      - targets:
+          - "gateway-1:9091"
+          - "gateway-2:9091"
+        labels: { plane: data }
+
+# Wire Alertmanager to actually deliver the alerts in alerts.yml:
+# alerting:
+#   alertmanagers:
+#     - static_configs:
+#         - targets: ["alertmanager:9093"]

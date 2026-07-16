@@ -22,3 +22,9 @@ node_name = "gateway-1"
 policy_write_path = "/var/lib/niyam/central-policy.toml"
 marg_sqlite_path = "/var/lib/niyam/niyam-marg.db"
 push_interval_seconds = 30
+
+# Prometheus metrics on their OWN bind, separate from the gateway traffic port (P20).
+# Unauthenticated by design: network-guard this bind. See deploy/observability/.
+[metrics]
+enabled = true
+bind = "0.0.0.0:9091"

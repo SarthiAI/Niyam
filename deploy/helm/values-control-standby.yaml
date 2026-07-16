@@ -1,0 +1,41 @@
+# Helm values for a WARM STANDBY control plane (HA, ADR-030). Run this ALONGSIDE an
+# active control plane, both pointed at the SAME Postgres. The standby reconciles its
+# in-memory cache from Postgres every `cache_refresh_seconds`, so on failover (route
+# traffic here) it is already warm: nodes reconnect without re-enrolling and audit push
+# resumes from the cursor.
+#
+#   # active (no cache_refresh, authoritative for its own cache):
+#   helm install niyam-control ./deploy/helm -f deploy/helm/values-control-active.yaml
+#   # standby:
+#   helm install niyam-standby ./deploy/helm -f deploy/helm/values-control-standby.yaml
+#
+# SQLite cannot back HA (single-file/single-node); HA REQUIRES the shared Postgres.
+profile: control
+
+# Inline the control config so both instances share ONE Postgres. The ONLY difference
+# from the active instance is cache_refresh_seconds here.
+config: |
+  mode = "control-plane"
+  [control]
+  bind = "0.0.0.0:9090"
+  store_backend = "postgres"
+  admin_token = "env:NIYAM_ADMIN_TOKEN"
+  enrollment_token = "env:NIYAM_ENROLL_TOKEN"
+  # Reconcile the read cache from Postgres so writes on the active instance show up here.
+  cache_refresh_seconds = 10
+  [postgres]
+  url = "env:NIYAM_POSTGRES_URL"
+
+env:
+  NIYAM_ADMIN_TOKEN: ""     # set via a Secret; MUST match the active instance
+  NIYAM_ENROLL_TOKEN: ""    # set via a Secret; MUST match the active instance
+  NIYAM_POSTGRES_URL: ""    # the SAME Postgres the active instance uses
+
+# A standby holds no local store file (state is in Postgres); no PVC needed.
+persistence:
+  enabled: false
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: false

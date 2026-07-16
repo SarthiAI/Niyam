@@ -14,3 +14,9 @@ issuer_keypair_path = "/var/lib/niyam/issuer-keypair.bin"
 # CHANGE these before any real use (or inject via env and omit here).
 admin_token = "CHANGE_ME_admin_token"
 enrollment_token = "CHANGE_ME_enrollment_token"
+
+# Prometheus metrics on their OWN bind, separate from the admin port above (P20).
+# Unauthenticated by design: network-guard this bind. See deploy/observability/.
+[metrics]
+enabled = true
+bind = "0.0.0.0:9091"

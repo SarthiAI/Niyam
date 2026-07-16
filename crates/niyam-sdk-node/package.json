@@ -1,5 +1,5 @@
 {
-  "name": "@niyam/sdk",
+  "name": "niyam-sdk",
   "version": "0.1.0",
   "description": "The unified Niyam SDK: embed the centrally-governed AI action gate in your own agent code",
   "license": "LicenseRef-Elastic-2.0",

@@ -55,6 +55,8 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# Prometheus metrics surface (P20, ADR-027).
+prometheus = { workspace = true }
 
 # Control plane (P02): HTTP client for enrollment/CLI, token hashing, ids, time.
 reqwest = { workspace = true }

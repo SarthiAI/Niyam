@@ -13,6 +13,7 @@ mod ctl;
 mod dataplane;
 mod enroll;
 mod lipicmd;
+mod metrics;
 mod parikshacmd;
 mod pramanacmd;
 mod protocol;

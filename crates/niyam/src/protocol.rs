@@ -3,6 +3,25 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The node<->centre wire protocol version this binary speaks (ADR-028). Bump it when
+/// the enroll/pull/push contract changes in a way that needs a compatibility gate.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// The oldest protocol version this binary still interoperates with. A peer outside
+/// `[MIN_SUPPORTED_PROTOCOL, PROTOCOL_VERSION]` is refused loudly at enrollment rather
+/// than allowed to mis-govern silently.
+pub const MIN_SUPPORTED_PROTOCOL: u32 = 1;
+
+/// Whether `peer` is within this binary's supported protocol window.
+pub fn protocol_compatible(peer: u32) -> bool {
+    peer >= MIN_SUPPORTED_PROTOCOL && peer <= PROTOCOL_VERSION
+}
+
+/// Serde default for an omitted `protocol_version`: treat a legacy peer that predates
+/// versioning as speaking the current version (it shipped before the field existed).
+fn default_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
+
 /// Opt-in server-side paging for the admin list reads (P13). When `limit` is absent
 /// the endpoint returns everything (so full exports like `ctl audit export` are
 /// unaffected); when present it returns at most `limit` items from `offset`, and the
@@ -38,12 +57,20 @@ pub struct EnrollRequest {
     /// Whether the node's chain uses hybrid (ML-DSA + Ed25519) signatures.
     #[serde(default)]
     pub hybrid: bool,
+    /// The protocol version the node speaks (ADR-028). Omitted by a legacy node,
+    /// which defaults to the current version.
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct EnrollResponse {
     pub node_id: String,
     pub node_token: String,
+    /// The protocol version the CENTRE speaks, so the node can check the centre is
+    /// within its supported window and refuse loudly otherwise (ADR-028).
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
 }
 
 #[derive(Serialize, Deserialize)]

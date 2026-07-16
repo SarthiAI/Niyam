@@ -1,9 +1,9 @@
 //! Node.js binding for the unified Niyam SDK. A thin napi-rs wrapper over
 //! `niyam-sdk-core`; all governance logic lives in the core crate. The package is
-//! `@niyam/sdk`.
+//! `niyam-sdk`.
 //!
 //! ```js
-//! const { GovernedGate } = require('@niyam/sdk')
+//! const { GovernedGate } = require('niyam-sdk')
 //! const gate = GovernedGate.enroll('http://127.0.0.1:9090', 'enrollment-token', 'billing-agent')
 //! const d = gate.dispatch(capabilityToken, 'tools.email.send', 'mailbox/support')
 //! if (d.allowed) sendEmail()  // decided in-process, recorded in a PQ audit chain, pushed centrally

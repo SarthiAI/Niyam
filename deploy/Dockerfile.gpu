@@ -1,0 +1,79 @@
+# GPU image for `mode = "safety-server"` (P22, ADR-029). Niyam runs the Drishti
+# content-safety models on an NVIDIA GPU with only a config change - no hand-assembly
+# (which is what P17 had to do by hand on a RunPod A40). The CPU image (deploy/Dockerfile)
+# stays the default for control / gateway / safety / full; this image is ONLY for the
+# GPU safety-server.
+#
+# Same recipe as the CPU image, three differences:
+#   1. the binary is built with the `gpu` cargo feature (drishti CUDA execution provider),
+#   2. the runtime library is the CUDA build of onnxruntime (libonnxruntime.so PLUS the
+#      CUDA provider plugins), pinned + sha256-verified from version-train.toml
+#      [external.onnx_runtime_gpu],
+#   3. the runtime base is an NVIDIA CUDA + cuDNN image so the CUDA/cuDNN libs the
+#      provider plugins link against are present.
+#
+# The BUILD needs no GPU (ort is load-dynamic, so libonnxruntime is only dlopen'd at
+# run time); only the RUN needs an NVIDIA GPU + the container toolkit. Linux/amd64 only.
+
+# ---- build: dynamic glibc binary, gpu feature ----
+FROM rust:1-bookworm AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends bash gawk grep \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+ENV SQLX_OFFLINE=true
+# Coherence gate (single Kavach trust-root line) before the release build.
+RUN bash scripts/check-coherence.sh Cargo.lock
+RUN cargo build -p niyam --release --features gpu \
+ && cp target/release/niyam /niyam
+
+# ---- runtime library: fetch + sha256-verify the pinned CUDA onnxruntime ----
+# Pinned in version-train.toml [external.onnx_runtime_gpu]; keep the two in sync.
+FROM debian:bookworm-slim AS runtime-lib
+ARG ORT_GPU_VERSION=1.24.4
+ARG ORT_GPU_ASSET=onnxruntime-linux-x64-gpu-1.24.4.tgz
+ARG ORT_GPU_SHA256=c5f804ff5d239b436fa59e9f2fb288a39f7eb9552f6a636c8b71e792e91a8808
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates tar \
+ && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    curl -sSL -o /tmp/ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_GPU_VERSION}/${ORT_GPU_ASSET}"; \
+    echo "${ORT_GPU_SHA256}  /tmp/ort.tgz" | sha256sum -c -; \
+    mkdir -p /opt/niyam/lib; \
+    tar -xzf /tmp/ort.tgz -C /tmp; \
+    # libonnxruntime.so AND the CUDA provider plugins (loaded beside the main .so).
+    cp -P /tmp/onnxruntime-linux-x64-gpu-${ORT_GPU_VERSION}/lib/libonnxruntime*.so* /opt/niyam/lib/
+
+# ---- runtime: CUDA + cuDNN base, non-root, GPU runtime bundled ----
+FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libstdc++6 libgomp1 ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -u 10001 -m -d /var/lib/niyam niyam \
+ && mkdir -p /var/lib/niyam/drishti-models && chown -R niyam /var/lib/niyam
+COPY --from=build /niyam /usr/local/bin/niyam
+COPY --from=runtime-lib /opt/niyam/lib /opt/niyam/lib
+COPY --from=build /src/version-train.toml /etc/niyam/version-train.toml
+COPY --from=build /src/examples/profiles /etc/niyam/profiles
+# ort load-dynamic opens the main runtime here; the CUDA provider plugins sit beside
+# it and are found on LD_LIBRARY_PATH (they link the CUDA/cuDNN libs the base image
+# provides). Set execution_provider = "cuda" in the Drishti config the safety-server
+# loads (see examples/profiles/drishti.toml / the safety-server profile).
+ENV ORT_DYLIB_PATH=/opt/niyam/lib/libonnxruntime.so
+ENV LD_LIBRARY_PATH=/opt/niyam/lib:${LD_LIBRARY_PATH}
+# NVIDIA container-runtime hints (the operator still runs with `--gpus all` or a
+# device request; these make all GPUs + the compute capability visible).
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+USER niyam
+WORKDIR /var/lib/niyam
+# The safety-server listener (default 0.0.0.0:8443). A gateway in `[safety] mode =
+# "remote"` points its service_url here.
+EXPOSE 8443
+ENTRYPOINT ["niyam"]
+# Run as the GPU safety-server, e.g.:
+#   docker run --gpus all -p 8443:8443 \
+#     -v /models:/var/lib/niyam/drishti-models \
+#     niyam:<ver>-gpu run --profile safety-server --config /etc/niyam/profiles/safety-server-gpu.toml
+CMD ["bom"]

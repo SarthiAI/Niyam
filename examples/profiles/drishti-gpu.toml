@@ -1,0 +1,59 @@
+# Drishti safety config for the GPU safety-server (P22, ADR-029). Identical to
+# drishti.toml EXCEPT it runs the ONNX models on the CUDA execution provider, so the
+# binary must be built with `--features gpu` and run on the GPU image (deploy/Dockerfile.gpu),
+# which bundles the CUDA onnxruntime + provider plugins. On a CPU box this line is
+# ignored/falls back; use drishti.toml there.
+#
+# Same pinned-by-reference models as drishti.toml (ADR-017); see it for the full notes.
+
+# Run inference on the NVIDIA GPU. Requires the gpu cargo feature + the CUDA
+# onnxruntime (both provided by the GPU image). Remove it / set "cpu" for CPU.
+execution_provider = "cuda"
+
+cache_dir = "/var/lib/niyam/drishti-models"
+
+# ── Prompt-injection classifier (request boundary) ───────────────────────────
+[prompt]
+max_tokens = 512
+positive_label = 1
+
+[prompt.model]
+id = "protectai-deberta-v3-prompt-injection-v2"
+
+[prompt.model.model]
+source = "remote"
+location = "https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2/resolve/main/onnx/model.onnx"
+sha256 = "f0ea7f239f765aedbde7c9e163a7cb38a79c5b8853d3f76db5152172047b228c"
+
+[prompt.model.tokenizer]
+source = "remote"
+location = "https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2/resolve/main/onnx/tokenizer.json"
+sha256 = "752fe5f0d5678ad563e1bd2ecc1ddf7a3ba7e2024d0ac1dba1a72975e26dff2f"
+
+# ── PII redaction (request boundary, regex, no model) ────────────────────────
+[pii]
+regex_enabled = true
+
+[pii.redaction]
+default = "mask"
+
+# ── Output-safety classifier (response boundary) ─────────────────────────────
+[output]
+categories = ["H", "H2", "HR", "OK", "S", "S3", "SH", "V", "V2"]
+multi_label = false
+safe_category = "OK"
+threshold = 0.5
+max_tokens = 512
+
+[output.model]
+id = "koalaai-text-moderation"
+
+[output.model.model]
+source = "remote"
+location = "https://huggingface.co/KoalaAI/Text-Moderation/resolve/main/onnx/model.onnx"
+sha256 = "fad115a8cd91eb803fb278249024fd9be85ec3566e996a19ba0c3d55f49379c5"
+
+[output.model.tokenizer]
+source = "remote"
+location = "https://huggingface.co/KoalaAI/Text-Moderation/resolve/main/tokenizer.json"
+sha256 = "02eccb4743ef6eeb5bf1fa77bca58cf5a42094ec91852a767e3825b1617f550b"

@@ -38,6 +38,10 @@ spec:
             {{- end }}
           ports:
             - containerPort: {{ include "niyam.port" . }}
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+            {{- end }}
           {{- if .Values.probes.enabled }}
           # /niyam/health needs no auth and answers on both planes. A generous
           # startupProbe covers the safety/full profiles' one-time model load
@@ -94,8 +98,14 @@ spec:
   type: {{ .Values.service.type }}
   selector: { app: niyam, profile: "{{ .Values.profile }}" }
   ports:
-    - port: {{ include "niyam.port" . }}
+    - name: http
+      port: {{ include "niyam.port" . }}
       targetPort: {{ include "niyam.port" . }}
+    {{- if .Values.metrics.enabled }}
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+    {{- end }}
 {{- if .Values.config }}
 ---
 apiVersion: v1

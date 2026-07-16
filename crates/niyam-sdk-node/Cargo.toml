@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Node.js binding for the unified Niyam SDK (@niyam/sdk), built on niyam-sdk-core"
+description = "Node.js binding for the unified Niyam SDK (niyam-sdk), built on niyam-sdk-core"
 
 [lib]
 crate-type = ["cdylib"]

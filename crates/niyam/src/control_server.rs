@@ -21,6 +21,7 @@ use rust_embed::RustEmbed;
 
 use crate::config::NiyamConfig;
 use crate::control_store::{ControlStore, Node, StoredAgent, StoredEvidence, StoredRunner, StoredToken};
+use crate::metrics::Metrics;
 use crate::protocol::*;
 
 /// Max body accepted on the node audit push (`/v1/audit`). The node chunks its push
@@ -46,6 +47,8 @@ struct Ctx {
     issuer_signer: Arc<Signer>,
     issuer_bundle: PublicKeyBundle,
     issuer_did: String,
+    /// Governance + operational metrics (P20, ADR-027).
+    metrics: Metrics,
 }
 
 pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
@@ -57,7 +60,40 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
         .resolved_control_store()
         .context("resolving the control store backend")?;
     tracing::info!(backend = %control.store_backend, "opening control store");
-    let store = ControlStore::load(store_cfg).await?;
+    let metrics = Metrics::new();
+    let store = ControlStore::load(store_cfg, metrics.clone()).await?;
+    store.refresh_node_gauge().await;
+
+    // HA cache reconcile (ADR-030): when running more than one control-plane instance
+    // on a shared Postgres, periodically reload the in-memory cache from the store so a
+    // write on another instance becomes visible here. Off by default (single instance
+    // is authoritative for its own cache).
+    if control.cache_refresh_seconds > 0 {
+        let store_bg = store.clone();
+        let interval = control.cache_refresh_seconds;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval));
+            tick.tick().await; // the first tick fires immediately; skip it (just loaded)
+            loop {
+                tick.tick().await;
+                if let Err(e) = store_bg.reconcile_from_store().await {
+                    tracing::warn!(error = %e, "control-plane cache reconcile from store failed");
+                }
+            }
+        });
+        tracing::info!(seconds = control.cache_refresh_seconds, "HA cache reconcile enabled");
+    }
+
+    // Metrics endpoint on its own bind (opt-in), separate from the admin port (ADR-027).
+    if cfg.metrics.enabled {
+        let bind = cfg.metrics.bind.clone();
+        let m = metrics.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::metrics::serve(bind, m).await {
+                tracing::error!(error = %e, "metrics endpoint stopped");
+            }
+        });
+    }
 
     let admin_token = control.admin_token.clone().unwrap_or_else(|| {
         let t = format!("niyam_admin_{}", uuid::Uuid::new_v4());
@@ -80,6 +116,7 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
         issuer_signer,
         issuer_bundle,
         issuer_did: control.issuer_did.clone(),
+        metrics,
     };
 
     let app = Router::new()
@@ -183,6 +220,18 @@ async fn enroll(
     if sha256_hex(&tok) != ctx.enroll_hash {
         return Err((StatusCode::UNAUTHORIZED, "invalid enrollment token".to_string()));
     }
+    // Protocol compatibility gate (ADR-028): refuse a node outside the supported window
+    // loudly rather than let an incompatible pair mis-govern silently.
+    if !protocol_compatible(req.protocol_version) {
+        return Err((
+            StatusCode::UPGRADE_REQUIRED,
+            format!(
+                "node protocol version {} is outside the supported range [{}, {}]; upgrade the \
+                 node or the control plane so their versions are compatible (see docs/UPGRADE.md)",
+                req.protocol_version, MIN_SUPPORTED_PROTOCOL, PROTOCOL_VERSION
+            ),
+        ));
+    }
     let node_id = uuid::Uuid::new_v4().to_string();
     let node_token = format!("niyam_node_{}", uuid::Uuid::new_v4());
     let node = Node {
@@ -193,18 +242,18 @@ async fn enroll(
         last_seen: None,
         public_bundle: req.public_bundle.clone(),
         hybrid: req.hybrid,
-        audit_jsonl: String::new(),
         audit_entries: 0,
         audit_verified: false,
         audit_center_verified: false,
         audit_last_hash: String::new(),
     };
     ctx.store.register_node(node).await.map_err(ise)?;
+    ctx.metrics.enroll_total.inc();
     let _ = ctx
         .store
         .record_admin("enroll", &format!("node {node_id} ({})", req.name))
         .await;
-    Ok(Json(EnrollResponse { node_id, node_token }))
+    Ok(Json(EnrollResponse { node_id, node_token, protocol_version: PROTOCOL_VERSION }))
 }
 
 async fn get_policy(
@@ -212,6 +261,7 @@ async fn get_policy(
     headers: HeaderMap,
 ) -> Result<Json<PolicyResponse>, (StatusCode, String)> {
     require_node(&ctx, &headers).await?;
+    ctx.metrics.policy_pulls_total.inc();
     let (version, toml) = ctx.store.policy().await;
     Ok(Json(PolicyResponse { version, toml }))
 }
@@ -247,18 +297,27 @@ async fn push_audit(
     // the node's pinned bundle and replace the stored chain. The centre trusts its own
     // check, not the node's self-report.
     if req.from_index == 0 {
-        let center_verified = center_verify(&node, &req.jsonl);
-        let last_hash = last_entry_hash(&req.jsonl);
-        if !center_verified {
+        // Post-quantum verification is CPU-heavy; run it on the blocking pool so
+        // concurrent pushes from different nodes verify in parallel instead of
+        // serializing on the async workers. The body moves in and back out, no clone
+        // (P19, ADR-026).
+        let (center_verified, last_hash, jsonl) =
+            verify_full_offthread(&node, req.jsonl).await.map_err(|e| ise(e.into()))?;
+        if center_verified {
+            ctx.metrics.center_verify_pass_total.inc();
+        } else {
+            ctx.metrics.center_verify_failed_total.inc();
             tracing::warn!(node = %node.id, "full audit chain failed independent verification at the centre");
         }
+        ctx.metrics.audit_records_ingested_total.inc_by(req.entry_count);
+        mark_node_seen(&ctx, &node);
         // The node chunks its initial sync, so this may be only the FIRST segment of a
         // fresh chain (from_index 0), not the whole chain. Store exactly what arrived and
         // advance the cursor by that; subsequent segments append and link (P15).
         ctx.store
             .replace_audit(
                 &node.token_hash,
-                req.jsonl,
+                jsonl,
                 req.entry_count,
                 req.verified,
                 center_verified,
@@ -293,9 +352,15 @@ async fn push_audit(
     }
 
     // Verify the segment links onto the stored chain and is correctly signed, without
-    // re-verifying from genesis (O(new), not O(total)).
-    let seg_ok = verify_segment(&node, &req.jsonl, &node.audit_last_hash);
+    // re-verifying from genesis (O(new), not O(total)). Run the PQ check on the
+    // blocking pool (parallel across nodes, off the async workers); the body moves in
+    // and back out (P19, ADR-026).
+    let (seg_ok, last_hash, jsonl) =
+        verify_segment_offthread(&node, req.jsonl, node.audit_last_hash.clone())
+            .await
+            .map_err(|e| ise(e.into()))?;
     if !seg_ok {
+        ctx.metrics.center_verify_failed_total.inc();
         tracing::warn!(node = %node.id, "incremental audit segment failed independent verification; rejecting");
         let _ = ctx.store.mark_audit_unverified(&node.token_hash).await;
         return Ok(Json(AuditPushResponse {
@@ -305,7 +370,9 @@ async fn push_audit(
             resync: false,
         }));
     }
-    let last_hash = last_entry_hash(&req.jsonl);
+    ctx.metrics.center_verify_pass_total.inc();
+    ctx.metrics.audit_records_ingested_total.inc_by(req.entry_count);
+    mark_node_seen(&ctx, &node);
     // The whole chain stays verified iff it was verified before AND this segment
     // verifies onto it.
     let center_verified = node.audit_center_verified && seg_ok;
@@ -319,7 +386,7 @@ async fn push_audit(
     ctx.store
         .append_audit(
             &node.token_hash,
-            &req.jsonl,
+            &jsonl,
             req.entry_count,
             req.verified,
             center_verified,
@@ -335,6 +402,16 @@ async fn push_audit(
     }))
 }
 
+/// Record a node's last-seen unix timestamp on the per-node gauge, so an operator can
+/// alert "node dark" with `time() - niyam_node_last_seen_timestamp_seconds > threshold`
+/// (P20, ADR-027).
+fn mark_node_seen(ctx: &Ctx, node: &Node) {
+    ctx.metrics
+        .node_last_seen_timestamp
+        .with_label_values(&[&node.id, &node.name])
+        .set(chrono::Utc::now().timestamp());
+}
+
 /// The `entry_hash` of the last entry in a JSONL chain (empty if none parses).
 fn last_entry_hash(jsonl: &str) -> String {
     match kavach_pq::audit::parse_jsonl(jsonl.as_bytes()) {
@@ -344,12 +421,12 @@ fn last_entry_hash(jsonl: &str) -> String {
 }
 
 /// Verify an incremental segment links from `previous_hash` and is correctly signed
-/// against the node's pinned bundle. False on any problem.
-fn verify_segment(node: &Node, jsonl: &str, previous_hash: &str) -> bool {
-    if node.public_bundle.is_empty() {
+/// against the pinned bundle. False on any problem.
+fn verify_segment(public_bundle: &str, hybrid: bool, jsonl: &str, previous_hash: &str) -> bool {
+    if public_bundle.is_empty() {
         return false;
     }
-    let bundle: PublicKeyBundle = match serde_json::from_str(&node.public_bundle) {
+    let bundle: PublicKeyBundle = match serde_json::from_str(public_bundle) {
         Ok(b) => b,
         Err(_) => return false,
     };
@@ -357,8 +434,26 @@ fn verify_segment(node: &Node, jsonl: &str, previous_hash: &str) -> bool {
         Ok(e) => e,
         Err(_) => return false,
     };
-    let verifier = kavach_pq::Verifier::from_bundle(&bundle, node.hybrid);
+    let verifier = kavach_pq::Verifier::from_bundle(&bundle, hybrid);
     kavach_pq::audit::verify_chain_from(&entries, &verifier, previous_hash).is_ok()
+}
+
+/// Verify an incremental segment on the blocking pool. The body moves INTO the task
+/// and returns back OUT (no clone) alongside the verdict and the segment's last hash,
+/// so many nodes' pushes verify in parallel off the async workers (P19, ADR-026).
+async fn verify_segment_offthread(
+    node: &Node,
+    jsonl: String,
+    previous_hash: String,
+) -> Result<(bool, String, String), tokio::task::JoinError> {
+    let public_bundle = node.public_bundle.clone();
+    let hybrid = node.hybrid;
+    tokio::task::spawn_blocking(move || {
+        let ok = verify_segment(&public_bundle, hybrid, &jsonl, &previous_hash);
+        let last_hash = last_entry_hash(&jsonl);
+        (ok, last_hash, jsonl)
+    })
+    .await
 }
 
 /// The capability-token issuer bundle, for an enrolled node/SDK to verify the
@@ -385,13 +480,13 @@ async fn node_get_revocations(
     Ok(Json(RevocationsResponse { revoked: ctx.store.revoked_token_ids().await }))
 }
 
-/// Verify a pushed chain against the node's pinned public bundle. Returns false on
+/// Verify a whole pushed chain against the pinned public bundle. Returns false on
 /// any problem (missing bundle, bad JSON, parse failure, or signature/link failure).
-fn center_verify(node: &Node, jsonl: &str) -> bool {
-    if node.public_bundle.is_empty() {
+fn center_verify(public_bundle: &str, hybrid: bool, jsonl: &str) -> bool {
+    if public_bundle.is_empty() {
         return false;
     }
-    let bundle: PublicKeyBundle = match serde_json::from_str(&node.public_bundle) {
+    let bundle: PublicKeyBundle = match serde_json::from_str(public_bundle) {
         Ok(b) => b,
         Err(_) => return false,
     };
@@ -399,8 +494,25 @@ fn center_verify(node: &Node, jsonl: &str) -> bool {
         Ok(e) => e,
         Err(_) => return false,
     };
-    let verifier = kavach_pq::Verifier::from_bundle(&bundle, node.hybrid);
+    let verifier = kavach_pq::Verifier::from_bundle(&bundle, hybrid);
     kavach_pq::audit::verify_chain(&entries, &verifier).is_ok()
+}
+
+/// Verify a whole chain on the blocking pool. The body moves INTO the task and
+/// returns back OUT (no clone) alongside the verdict and the chain's last hash, so
+/// concurrent full syncs verify in parallel off the async workers (P19, ADR-026).
+async fn verify_full_offthread(
+    node: &Node,
+    jsonl: String,
+) -> Result<(bool, String, String), tokio::task::JoinError> {
+    let public_bundle = node.public_bundle.clone();
+    let hybrid = node.hybrid;
+    tokio::task::spawn_blocking(move || {
+        let ok = center_verify(&public_bundle, hybrid, &jsonl);
+        let last_hash = last_entry_hash(&jsonl);
+        (ok, last_hash, jsonl)
+    })
+    .await
 }
 
 // ── admin endpoints ──────────────────────────────────────────────────────────
@@ -659,28 +771,29 @@ async fn get_audit(
     let nodes = ctx.store.nodes().await;
     // The estate-wide entry total is over ALL nodes, independent of paging.
     let total_entries: u64 = nodes.iter().map(|n| n.audit_entries).sum();
-    // Page over nodes: a large estate returns one page of node chains, not all of
-    // them (P13). The flat `jsonl` covers only the returned page.
-    let all: Vec<NodeAuditSummary> = nodes
-        .iter()
-        .map(|n| NodeAuditSummary {
+    // Page over node METADATA first (cheap), then load the audit chain ONLY for the
+    // nodes on the returned page - the control plane no longer holds any chain in RAM
+    // (P19, ADR-026). `ctl audit export` sends no limit, so it pages all nodes and
+    // gets every complete chain from the store.
+    let (page_nodes, total_nodes) = page.apply(nodes);
+    let mut summaries: Vec<NodeAuditSummary> = Vec::with_capacity(page_nodes.len());
+    let mut jsonl = String::new();
+    for n in &page_nodes {
+        let node_jsonl = ctx.store.node_audit(&n.id).await.map_err(ise)?;
+        if !node_jsonl.is_empty() {
+            jsonl.push_str(&node_jsonl);
+            if !node_jsonl.ends_with('\n') {
+                jsonl.push('\n');
+            }
+        }
+        summaries.push(NodeAuditSummary {
             node_id: n.id.clone(),
             name: n.name.clone(),
             entries: n.audit_entries,
             verified: n.audit_verified,
             center_verified: n.audit_center_verified,
-            jsonl: n.audit_jsonl.clone(),
-        })
-        .collect();
-    let (summaries, total_nodes) = page.apply(all);
-    let mut jsonl = String::new();
-    for s in &summaries {
-        if !s.jsonl.is_empty() {
-            jsonl.push_str(&s.jsonl);
-            if !s.jsonl.ends_with('\n') {
-                jsonl.push('\n');
-            }
-        }
+            jsonl: node_jsonl,
+        });
     }
     Ok(Json(AggregatedAuditResponse { jsonl, total_entries, nodes: summaries, total_nodes }))
 }
@@ -1208,14 +1321,19 @@ async fn generate_bundle(
         }
     }
     for n in ctx.store.nodes().await {
-        if n.public_bundle.is_empty() || n.audit_jsonl.is_empty() {
+        if n.public_bundle.is_empty() {
+            continue;
+        }
+        // Load this node's chain from the store on demand (no longer held in RAM).
+        let node_jsonl = ctx.store.node_audit(&n.id).await.map_err(ise)?;
+        if node_jsonl.is_empty() {
             continue;
         }
         if let Ok(bundle) = serde_json::from_str::<PublicKeyBundle>(&n.public_bundle) {
             chains.push(pramana::SourceChain {
                 id: n.id,
                 source: format!("node:{}", n.name),
-                jsonl: n.audit_jsonl,
+                jsonl: node_jsonl,
                 bundle,
                 hybrid: n.hybrid,
             });

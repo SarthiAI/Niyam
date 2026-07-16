@@ -125,16 +125,25 @@ A single check on the GPU takes about **6 ms**. One A40 saturates at roughly the
 number of GPU boxes to your real safety‑call rate. This turns the two AI‑model filters from
 the throughput ceiling into a comfortably provisioned shared service.
 
-**Mind the network hop.** In our test the gateway (in India) reached the GPU box through a
-public cross‑region proxy, which added about **1 second** of round trip per call, dwarfing
-the 6 ms of actual inference. That is a test artifact, not the product: run the gateway and
-the safety box in the **same region / private network** and the hop is a few milliseconds.
-Always keep them close; never send safety traffic across the public internet (it carries the
-very prompts and personal data the checks inspect).
+**Re‑confirmed on the shipped GPU image.** We re‑ran the safety service on an A40 as the
+packaged GPU image (`deploy/Dockerfile.gpu`: the binary built `--features gpu`, the CUDA
+onnxruntime bundled, models on the CUDA execution provider). The models loaded on the GPU,
+`nvidia-smi` showed the process using about **2.3 GB** of GPU memory, `/readyz` returned
+healthy, and the four decisions (benign allowed, injection blocked, personal data masked,
+unsafe response blocked) were identical to embedded and CPU safety end‑to‑end through a
+remote‑mode gateway. The image is the same composition as the throughput run above, so those
+A40 rates are the reference.
+
+**Keep the gateway and the safety box close.** Run the gateway and the safety service in the
+**same region / private network** so the round trip is a few milliseconds, not more than the
+inference itself. Never send safety traffic across the public internet: it carries the very
+prompts and personal data the checks inspect. (An earlier cross‑region test measured about a
+**1 second** proxy hop per call, dwarfing the inference; that is a deployment mistake, not
+the product.)
 
 The decisions are identical whether safety runs embedded or on the GPU service: we verified
 the same four outcomes (benign allowed, injection blocked, personal data masked, unsafe
-response blocked) end‑to‑end through the GPU service, matching in‑gateway safety exactly.
+response blocked) end‑to‑end through the GPU image, matching in‑gateway safety exactly.
 
 Safety was also confirmed to actually *work* on the cloud, not just cost time: a prompt
 injection attack was blocked (rejected), a benign prompt passed, personal data in a
@@ -165,6 +174,20 @@ The central brain does two very different kinds of work, and they are 400x apart
   record additionally verifies each record's signature (a CPU cost that did not change);
   the store itself is no longer what limits it.
 
+- **Collecting the tamper-proof record (audit ingest): measured at scale.** A fleet of 16
+  gateways pushing signed records to one control plane was independently re-verified and
+  stored at **~2,000-2,900 records/sec (SQLite)** early, easing to **~800/sec** once the
+  file passed several GB (SQLite append cost grows with size), and **~1,100/sec (Postgres,
+  512-record batched segments)**. This is the supply the 16 gateways produced; the control
+  plane's own signature-verify now runs off the async workers in parallel (it was ~50-85/sec
+  single-threaded before), so the centre is **no longer the ingest bottleneck** at this fleet
+  size. Scale beyond it by adding control planes (split by team).
+- **The record can grow to gigabytes and the control plane's memory stays flat.** During the
+  soak the stored record grew to **5.8 GB on disk** while the control plane's resident memory
+  stayed **bounded at a few hundred MB** the whole time (it holds only a small per-node
+  summary and reads the record from its store on demand). No memory leak: RSS never tracked
+  the on-disk size.
+
 **Which store should you use?**
 
 - **SQLite (the default): almost everyone.** It is in-process, needs no database to run,
@@ -181,9 +204,21 @@ The central brain does two very different kinds of work, and they are 400x apart
 
 If one control plane is ever not enough, you can also **run more than one, split by team
 or business unit** - the design supports independent control planes, each adding its own
-full capacity. Give the control plane enough memory, too: the tamper-proof record is also
-held in memory for fast serving and grows with volume, so size RAM for it and turn on
-record retention for long-running estates.
+full capacity. The control plane's memory stays bounded no matter how large the record
+grows: it keeps only a small summary per node in memory (how many entries, the latest
+hash, whether it verified) and reads the actual tamper-proof record from its store on
+demand when the console or an export asks for it. So you size its RAM for the number of
+nodes, not for the total history; the history lives on disk (or Postgres).
+
+**High availability, validated live.** With two control planes sharing one Postgres (one
+active, one warm standby that reconciles its in-memory cache on a timer, both sharing the
+issuer key), we enrolled and minted on the active and watched the standby converge with no
+split state; then we **killed the active** and confirmed the gateways kept enforcing on their
+cached rules the whole time (valid calls allowed, unauthorized calls refused, records buffered
+locally). Pointing the traffic at the standby, each gateway **reconnected without re-enrolling
+and resumed pushing its buffered records from exactly where it left off** (an incremental
+catch-up, not a full resend), and the standby independently re-verified them. Failover loses
+no records and mis-governs nothing. See `docs/OPERATIONS.md` for the supported topology.
 
 ## The SDK gate (check built into your own code)
 
@@ -195,9 +230,12 @@ fewer tool calls than that, so an embedded gate is never the bottleneck.
 
 Held under steady traffic for an extended soak while watching memory, open connections,
 and threads: on the gateway they all rise to a steady level and stop, flat, no leak. The
-tamper‑proof record is capped in memory and spills older entries to disk. The one thing
-that does grow is the central record store (it keeps everything, by design, until you set
-retention); that is the same write‑store item above, not a leak.
+tamper‑proof record is capped in memory and spills older entries to disk. The control
+plane, too, no longer holds the aggregated record in memory - it keeps only a per‑node
+summary and serves the record from its store - so its memory is bounded by the number of
+nodes, not by total history. The one thing that grows is the central record store on disk
+(it keeps everything, by design, until you set retention); that is the same write‑store
+item above, not a leak.
 
 ## Sizing, in one paragraph
 

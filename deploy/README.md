@@ -12,7 +12,7 @@ a different composition, never a cut-down build.
 | `gateway` | LLM traffic gateway (Marg) + Kavach gate (enforce) + PQ audit | `:8080` OpenAI-compatible | binary / image |
 | `safety`  | gateway + Drishti content safety (PII/injection/output) | `:8080` | binary / image |
 | `full`    | safety + the Marg admin router mounted | `:8080` (+ `/admin`) | binary / image |
-| `gate`    | the embedded action gate | in your app | `pip install niyam` / `@niyam/sdk` |
+| `gate`    | the embedded action gate | in your app | `pip install niyam-sdk` / `niyam-sdk` |
 
 Select a profile at run time:
 
@@ -22,7 +22,7 @@ niyam run --profile gateway --config profiles/gateway.toml
 niyam run --profile full    --config profiles/full.toml
 ```
 
-`gate` is the SDK - a team imports `niyam` (Python) or `@niyam/sdk` (Node), enrolls,
+`gate` is the SDK - a team imports `niyam` (Python) or `niyam-sdk` (Node), enrolls,
 and wraps its tool dispatch. See `crates/niyam-sdk-python` / `crates/niyam-sdk-node`.
 
 ## Bill of materials
@@ -197,6 +197,49 @@ availability over enforcement during a safety outage.
 Run the `drishti-server` inside your own trust boundary, over TLS, with a bearer token:
 request text carries the very PII and prompts the checks inspect. Never expose it on the
 public internet.
+
+### The GPU image (no hand-assembly)
+
+`deploy/Dockerfile.gpu` packages the GPU safety-server so you run it with just a config
+file, instead of assembling CUDA + cuDNN + the GPU ONNX runtime by hand. It is the same
+recipe as the CPU image with three changes: the binary is built `--features gpu`, the
+bundled ONNX runtime is the CUDA build (with its `providers_cuda`/`providers_shared`
+plugins), and the base is an NVIDIA CUDA 12.4 + cuDNN 9 runtime image. All versions are
+pinned + sha256-verified in `version-train.toml` (`[external.onnx_runtime_gpu]`). The
+image **builds without a GPU** (the ONNX runtime is load-dynamic); only the RUN needs one.
+
+Build and push it to your own registry (Niyam is self-hosted, so there is no central
+registry). The build also runs the coherence gate and a `bom` smoke:
+
+```bash
+scripts/build-gpu-image.sh                 # -> niyam:<version>-gpu
+docker tag niyam:0.1.0-gpu <registry>/niyam:0.1.0-gpu
+docker push <registry>/niyam:0.1.0-gpu
+```
+
+Run it on a GPU host with the NVIDIA container toolkit:
+
+```bash
+docker run --gpus all -p 8443:8443 \
+  -e DRISHTI_TOKEN=... \
+  -v /path/to/models:/var/lib/niyam/drishti-models \
+  <registry>/niyam:0.1.0-gpu \
+  run --profile safety-server --config /etc/niyam/profiles/safety-server-gpu.toml
+```
+
+The baked `safety-server-gpu.toml` + `drishti-gpu.toml` set `execution_provider = "cuda"`;
+`docs/CAPACITY.md` has the measured GPU throughput (an A40 did ~196/s prompt-injection and
+~100/s output vs 17-44 / 1-4 on CPU). On Kubernetes, use the GPU values file (it requests
+`nvidia.com/gpu`, schedules onto GPU nodes, and selects the baked GPU config):
+
+```bash
+helm install niyam-safety ./deploy/helm -f deploy/helm/values-safety-server-gpu.yaml \
+  --set image.repository=<registry>/niyam --set image.tag=0.1.0-gpu
+```
+
+`release.yml`'s `gpu-image` job builds + smoke-tests this image every release (no push;
+you push to your own registry). The on-GPU run, remote-gateway parity, and throughput are
+re-validated on real hardware in the consolidated cloud pass.
 
 **Embedded on a GPU instead.** To run the *in-process* models on a GPU (no separate
 service), build with the `gpu` feature (`cargo build -p niyam --features gpu`, links the

@@ -1,0 +1,30 @@
+# Helm values for the ACTIVE control plane in an HA pair (ADR-030). Shares ONE Postgres
+# with the warm standby (values-control-standby.yaml). No cache_refresh here: the active
+# instance is authoritative for its own cache (its writes update memory + Postgres
+# together). Route node + admin traffic to THIS instance; on failure, route to the standby.
+profile: control
+
+config: |
+  mode = "control-plane"
+  [control]
+  bind = "0.0.0.0:9090"
+  store_backend = "postgres"
+  admin_token = "env:NIYAM_ADMIN_TOKEN"
+  enrollment_token = "env:NIYAM_ENROLL_TOKEN"
+  [postgres]
+  url = "env:NIYAM_POSTGRES_URL"
+
+env:
+  NIYAM_ADMIN_TOKEN: ""     # set via a Secret; MUST match the standby
+  NIYAM_ENROLL_TOKEN: ""    # set via a Secret; MUST match the standby
+  NIYAM_POSTGRES_URL: ""    # the SAME Postgres the standby uses
+
+# State lives in Postgres; the issuer keypair is the one stateful file - back it up
+# (docs/UPGRADE.md) or mount it from a Secret so both instances share the same issuer.
+persistence:
+  enabled: false
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: false

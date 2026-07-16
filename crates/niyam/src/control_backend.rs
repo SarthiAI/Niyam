@@ -36,6 +36,23 @@ pub const T_FRAMEWORKS: &str = "niyam_frameworks";
 pub const T_ADMIN: &str = "niyam_admin";
 pub const T_POLICY: &str = "niyam_policy";
 const T_AUDIT: &str = "niyam_audit_segments";
+/// Bookkeeping table: `schema_version` (and room for future store metadata), ADR-028.
+const T_META: &str = "niyam_meta";
+
+/// The store schema version this binary understands. Bump it and append a `MIGRATIONS`
+/// entry whenever the schema changes (ADR-028).
+const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+/// Ordered forward migrations, applied to a store below `CURRENT_SCHEMA_VERSION`. Each
+/// is `(target_version, sql)`, run in a transaction that also stamps the version, so a
+/// crash never leaves a half-applied step; the version guard makes a re-run a no-op.
+/// The SQL here is portable across SQLite and Postgres; a step that needs per-backend
+/// SQL would branch in `apply_migration`.
+const MIGRATIONS: &[(i64, &str)] = &[
+    // v2: a timestamp on each audit segment, so age-based retention can prune the
+    // append-only aggregated audit later (the one unbounded-on-disk item, P15).
+    (2, "ALTER TABLE niyam_audit_segments ADD COLUMN created_at TEXT"),
+];
 
 const KV_TABLES: &[&str] = &[
     T_NODES,
@@ -68,8 +85,10 @@ pub trait ControlBackend: Send + Sync {
     async fn replace_audit(&self, node_id: &str, jsonl: &str) -> anyhow::Result<()>;
     /// The highest segment `seq` stored for a node, or -1 if it has none.
     async fn max_audit_seq(&self, node_id: &str) -> anyhow::Result<i64>;
-    /// Every node's audit, concatenated per node in segment order (startup rebuild).
-    async fn load_audit_all(&self) -> anyhow::Result<Vec<(String, String)>>;
+    /// One node's audit chain (all its segments concatenated in segment order),
+    /// loaded on demand to serve a read. Empty string if the node has no audit.
+    /// The control plane no longer holds this blob in RAM (P19, ADR-026).
+    async fn load_audit_node(&self, node_id: &str) -> anyhow::Result<String>;
 }
 
 /// The sqlx-backed implementation, over either pool. One impl serves both DBs; the
@@ -118,9 +137,12 @@ impl SqlxBackend {
         };
         let b = Self { pool };
         b.ensure_schema().await.context("creating the control store schema")?;
+        b.migrate().await.context("migrating the control store schema")?;
         Ok(b)
     }
 
+    /// Create the BASELINE (v1) schema if the store is empty. Never alters existing
+    /// tables - schema evolution goes through `migrate` (ADR-028).
     async fn ensure_schema(&self) -> anyhow::Result<()> {
         for table in KV_TABLES {
             let sql = format!(
@@ -134,6 +156,107 @@ impl SqlxBackend {
               PRIMARY KEY (node_id, seq))"
         );
         self.execute(&audit).await?;
+        let meta = format!("CREATE TABLE IF NOT EXISTS {T_META} (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+        self.execute(&meta).await?;
+        Ok(())
+    }
+
+    /// Bring the store up to `CURRENT_SCHEMA_VERSION`, fail-closed if it is NEWER than
+    /// this binary understands (ADR-028). An absent version means a brand-new or a
+    /// pre-P21 store; both are the v1 baseline, so the floor is v1.
+    async fn migrate(&self) -> anyhow::Result<()> {
+        let stored_opt = self.read_schema_version().await?;
+        let stored = stored_opt.unwrap_or(1);
+        if stored > CURRENT_SCHEMA_VERSION {
+            anyhow::bail!(
+                "control store schema_version {stored} is NEWER than this binary supports \
+                 ({CURRENT_SCHEMA_VERSION}); refusing to start. Run the matching (newer) niyam \
+                 version, or restore a pre-upgrade backup (see docs/UPGRADE.md). The store was \
+                 NOT modified."
+            );
+        }
+        // Stamp a fresh/pre-P21 store at its baseline so the version row exists.
+        if stored_opt.is_none() {
+            self.stamp_version(1).await?;
+        }
+        for (version, sql) in MIGRATIONS {
+            if *version > stored {
+                tracing::info!(from = stored, to = *version, "applying control store migration");
+                self.apply_migration(*version, sql).await.with_context(|| {
+                    format!("applying migration to schema_version {version}")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The stored schema version, or None if the store predates versioning.
+    async fn read_schema_version(&self) -> anyhow::Result<Option<i64>> {
+        let sql = format!("SELECT v FROM {T_META} WHERE k = 'schema_version'");
+        let v: Option<String> = match &self.pool {
+            Pool::Sqlite(p) => sqlx::query_scalar::<_, String>(&sql).fetch_optional(p).await?,
+            Pool::Postgres(p) => sqlx::query_scalar::<_, String>(&sql).fetch_optional(p).await?,
+        };
+        Ok(v.and_then(|s| s.trim().parse::<i64>().ok()))
+    }
+
+    /// Record the schema version in `niyam_meta` (which is `(k, v)`, not the keyed-doc
+    /// `(k, doc)` shape, so it does not use the generic `upsert`). Used to stamp a
+    /// baseline; migrations stamp their own version inside their transaction.
+    async fn stamp_version(&self, version: i64) -> anyhow::Result<()> {
+        let v = version.to_string();
+        match &self.pool {
+            Pool::Sqlite(p) => {
+                sqlx::query(&format!(
+                    "INSERT INTO {T_META} (k, v) VALUES ('schema_version', ?) \
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+                ))
+                .bind(&v)
+                .execute(p)
+                .await?;
+            }
+            Pool::Postgres(p) => {
+                sqlx::query(&format!(
+                    "INSERT INTO {T_META} (k, v) VALUES ('schema_version', $1) \
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+                ))
+                .bind(&v)
+                .execute(p)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply one migration and stamp the new version in the SAME transaction, so a
+    /// crash mid-migration never leaves a half-applied step (ADR-028).
+    async fn apply_migration(&self, version: i64, sql: &str) -> anyhow::Result<()> {
+        match &self.pool {
+            Pool::Sqlite(p) => {
+                let mut tx = p.begin().await?;
+                sqlx::query(sql).execute(&mut *tx).await?;
+                sqlx::query(&format!(
+                    "INSERT INTO {T_META} (k, v) VALUES ('schema_version', ?) \
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+                ))
+                .bind(version.to_string())
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
+            Pool::Postgres(p) => {
+                let mut tx = p.begin().await?;
+                sqlx::query(sql).execute(&mut *tx).await?;
+                sqlx::query(&format!(
+                    "INSERT INTO {T_META} (k, v) VALUES ('schema_version', $1) \
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+                ))
+                .bind(version.to_string())
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
+        }
         Ok(())
     }
 
@@ -181,24 +304,27 @@ impl ControlBackend for SqlxBackend {
     }
 
     async fn append_audit_segment(&self, node_id: &str, seq: i64, jsonl: &str) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().to_rfc3339();
         match &self.pool {
             Pool::Sqlite(p) => {
                 sqlx::query(&format!(
-                    "INSERT INTO {T_AUDIT} (node_id, seq, jsonl) VALUES (?, ?, ?)"
+                    "INSERT INTO {T_AUDIT} (node_id, seq, jsonl, created_at) VALUES (?, ?, ?, ?)"
                 ))
                 .bind(node_id)
                 .bind(seq)
                 .bind(jsonl)
+                .bind(&now)
                 .execute(p)
                 .await?;
             }
             Pool::Postgres(p) => {
                 sqlx::query(&format!(
-                    "INSERT INTO {T_AUDIT} (node_id, seq, jsonl) VALUES ($1, $2, $3)"
+                    "INSERT INTO {T_AUDIT} (node_id, seq, jsonl, created_at) VALUES ($1, $2, $3, $4)"
                 ))
                 .bind(node_id)
                 .bind(seq)
                 .bind(jsonl)
+                .bind(&now)
                 .execute(p)
                 .await?;
             }
@@ -207,6 +333,7 @@ impl ControlBackend for SqlxBackend {
     }
 
     async fn replace_audit(&self, node_id: &str, jsonl: &str) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().to_rfc3339();
         match &self.pool {
             Pool::Sqlite(p) => {
                 sqlx::query(&format!("DELETE FROM {T_AUDIT} WHERE node_id = ?"))
@@ -214,10 +341,11 @@ impl ControlBackend for SqlxBackend {
                     .execute(p)
                     .await?;
                 sqlx::query(&format!(
-                    "INSERT INTO {T_AUDIT} (node_id, seq, jsonl) VALUES (?, 0, ?)"
+                    "INSERT INTO {T_AUDIT} (node_id, seq, jsonl, created_at) VALUES (?, 0, ?, ?)"
                 ))
                 .bind(node_id)
                 .bind(jsonl)
+                .bind(&now)
                 .execute(p)
                 .await?;
             }
@@ -227,10 +355,11 @@ impl ControlBackend for SqlxBackend {
                     .execute(p)
                     .await?;
                 sqlx::query(&format!(
-                    "INSERT INTO {T_AUDIT} (node_id, seq, jsonl) VALUES ($1, 0, $2)"
+                    "INSERT INTO {T_AUDIT} (node_id, seq, jsonl, created_at) VALUES ($1, 0, $2, $3)"
                 ))
                 .bind(node_id)
                 .bind(jsonl)
+                .bind(&now)
                 .execute(p)
                 .await?;
             }
@@ -252,25 +381,27 @@ impl ControlBackend for SqlxBackend {
         })
     }
 
-    async fn load_audit_all(&self) -> anyhow::Result<Vec<(String, String)>> {
-        let sql = format!("SELECT node_id, jsonl FROM {T_AUDIT} ORDER BY node_id, seq");
-        let rows: Vec<(String, String)> = match &self.pool {
-            Pool::Sqlite(p) => sqlx::query_as::<_, (String, String)>(&sql).fetch_all(p).await?,
-            Pool::Postgres(p) => sqlx::query_as::<_, (String, String)>(&sql).fetch_all(p).await?,
+    async fn load_audit_node(&self, node_id: &str) -> anyhow::Result<String> {
+        let sql = format!("SELECT jsonl FROM {T_AUDIT} WHERE node_id = ");
+        let segs: Vec<String> = match &self.pool {
+            Pool::Sqlite(p) => sqlx::query_scalar::<_, String>(&format!("{sql}? ORDER BY seq"))
+                .bind(node_id)
+                .fetch_all(p)
+                .await?,
+            Pool::Postgres(p) => sqlx::query_scalar::<_, String>(&format!("{sql}$1 ORDER BY seq"))
+                .bind(node_id)
+                .fetch_all(p)
+                .await?,
         };
-        // Concatenate segments per node, preserving newline joins between segments.
-        let mut out: Vec<(String, String)> = Vec::new();
-        for (node_id, seg) in rows {
-            match out.last_mut() {
-                Some((id, acc)) if *id == node_id => {
-                    if !acc.is_empty() && !acc.ends_with('\n') {
-                        acc.push('\n');
-                    }
-                    acc.push_str(&seg);
-                }
-                _ => out.push((node_id, seg)),
+        // Concatenate the segments, preserving newline joins between them (exactly
+        // how the in-memory blob used to be assembled).
+        let mut acc = String::new();
+        for seg in segs {
+            if !acc.is_empty() && !acc.ends_with('\n') {
+                acc.push('\n');
             }
+            acc.push_str(&seg);
         }
-        Ok(out)
+        Ok(acc)
     }
 }

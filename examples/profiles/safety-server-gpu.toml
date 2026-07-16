@@ -1,0 +1,20 @@
+# Profile: safety-server on GPU (P22, ADR-029). Same as safety-server.toml but points
+# at drishti-gpu.toml (execution_provider = "cuda"). Run this on the GPU image
+# (deploy/Dockerfile.gpu, binary built --features gpu) on an NVIDIA GPU host:
+#
+#   docker run --gpus all -p 8443:8443 \
+#     -v /models:/var/lib/niyam/drishti-models \
+#     niyam:<ver>-gpu run --profile safety-server --config /etc/niyam/profiles/safety-server-gpu.toml
+#
+# A fleet of CPU gateways each set [safety] mode = "remote", service_url pointing here.
+profile = "safety-server"
+
+[safety_server]
+bind = "0.0.0.0:8443"
+# GPU Drishti config: the only difference from the CPU safety-server is this path.
+drishti_config_path = "drishti-gpu.toml"
+# Bearer token every gateway must present. env:VAR keeps the secret out of the file.
+auth_token = "env:DRISHTI_TOKEN"
+# Model-set id: a gateway pinning a different set gets 409 -> fail-closed block, so a
+# model-version change here can never silently alter fleet decisions.
+model_set = "prod-2026-07-gpu"

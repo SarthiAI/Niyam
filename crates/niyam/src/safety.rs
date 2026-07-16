@@ -34,6 +34,7 @@ use marg_server::{
 };
 
 use crate::config::SafetyConfig;
+use crate::metrics::Metrics;
 
 /// Load the embedded Drishti engine from a config TOML. Shared by the embedded
 /// safety plane and the `safety-server` mode (Niyam-as-a-safety-service). Eagerly
@@ -102,17 +103,19 @@ impl SafetyPlane {
         injection_threshold: f32,
         redact_pii: bool,
         fail_closed: bool,
+        metrics: Metrics,
     ) -> Arc<dyn RequestContentHook> {
         Arc::new(PreHook {
             engine: self.engine.clone(),
             injection_threshold,
             redact_pii,
             fail_closed,
+            metrics,
         })
     }
 
-    pub fn post_hook(self: &Arc<Self>, fail_closed: bool) -> Arc<dyn ResponseContentHook> {
-        Arc::new(PostHook { engine: self.engine.clone(), fail_closed })
+    pub fn post_hook(self: &Arc<Self>, fail_closed: bool, metrics: Metrics) -> Arc<dyn ResponseContentHook> {
+        Arc::new(PostHook { engine: self.engine.clone(), fail_closed, metrics })
     }
 }
 
@@ -143,6 +146,20 @@ struct PreHook {
     injection_threshold: f32,
     redact_pii: bool,
     fail_closed: bool,
+    metrics: Metrics,
+}
+
+impl PreHook {
+    fn allowed(&self, stage: &str) {
+        self.metrics.safety_allowed_total.with_label_values(&[stage]).inc();
+    }
+    fn blocked(&self, stage: &str) {
+        self.metrics.safety_blocked_total.with_label_values(&[stage]).inc();
+    }
+    fn fail_closed(&self, stage: &str) {
+        self.metrics.safety_fail_closed_total.inc();
+        self.blocked(stage);
+    }
 }
 
 #[async_trait]
@@ -152,11 +169,13 @@ impl RequestContentHook for PreHook {
         if !prompt.is_empty() {
             match self.engine.check_prompt(&prompt).await {
                 Ok(pc) if pc.score >= self.injection_threshold => {
+                    self.blocked("prompt");
                     return reject(422, "prompt_injection_detected");
                 }
-                Ok(_) => {}
+                Ok(_) => self.allowed("prompt"),
                 Err(e) => {
                     if should_block(&e, self.fail_closed, "prompt") {
+                        self.fail_closed("prompt");
                         return reject(422, "safety_unavailable");
                     }
                 }
@@ -164,10 +183,19 @@ impl RequestContentHook for PreHook {
         }
         if self.redact_pii {
             match redact_request_body(self.engine.as_ref(), &ctx.raw_body, self.fail_closed).await {
-                RedactResult::Modified(body) => return ContentDecision::AllowModified { body },
-                RedactResult::Refuse => return reject(422, "pii_policy_refused"),
-                RedactResult::Block => return reject(422, "safety_unavailable"),
-                RedactResult::Unchanged => {}
+                RedactResult::Modified(body) => {
+                    self.allowed("pii");
+                    return ContentDecision::AllowModified { body };
+                }
+                RedactResult::Refuse => {
+                    self.blocked("pii");
+                    return reject(422, "pii_policy_refused");
+                }
+                RedactResult::Block => {
+                    self.fail_closed("pii");
+                    return reject(422, "safety_unavailable");
+                }
+                RedactResult::Unchanged => self.allowed("pii"),
             }
         }
         ContentDecision::Allow
@@ -177,6 +205,7 @@ impl RequestContentHook for PreHook {
 struct PostHook {
     engine: Arc<dyn DrishtiSafety>,
     fail_closed: bool,
+    metrics: Metrics,
 }
 
 #[async_trait]
@@ -187,10 +216,18 @@ impl ResponseContentHook for PostHook {
             return ContentDecision::Allow;
         }
         match self.engine.check_output(&text).await {
-            Ok(oc) if matches!(oc.overall, SafetyVerdict::Fail) => reject(422, "unsafe_output"),
-            Ok(_) => ContentDecision::Allow,
+            Ok(oc) if matches!(oc.overall, SafetyVerdict::Fail) => {
+                self.metrics.safety_blocked_total.with_label_values(&["output"]).inc();
+                reject(422, "unsafe_output")
+            }
+            Ok(_) => {
+                self.metrics.safety_allowed_total.with_label_values(&["output"]).inc();
+                ContentDecision::Allow
+            }
             Err(e) => {
                 if should_block(&e, self.fail_closed, "output") {
+                    self.metrics.safety_fail_closed_total.inc();
+                    self.metrics.safety_blocked_total.with_label_values(&["output"]).inc();
                     reject(422, "safety_unavailable")
                 } else {
                     ContentDecision::Allow

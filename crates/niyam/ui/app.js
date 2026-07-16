@@ -364,7 +364,7 @@
       '<div class="signin-wrap"><div class="signin-glow-a"></div><div class="signin-glow-b"></div>' +
       '<div class="signin-card-wrap">' +
         '<div class="brand" style="margin-bottom:26px">' +
-          '<div class="brand-mark">' + icon("i-shield-check", "") + '</div>' +
+          '<img class="brand-logo" src="./logo.png" alt="Niyam" width="44" height="44">' +
           '<div><div class="brand-name">Niyam</div><div class="brand-tag">AI Governance</div></div>' +
         '</div>' +
         '<div class="card signin-card">' +
@@ -413,7 +413,7 @@
   function renderSidebar(e) {
     var html = '<aside class="sidebar">' +
       '<div class="sidebar-head">' +
-        '<div class="sidebar-mark">' + icon("i-shield-check") + '</div>' +
+        '<img class="sidebar-logo" src="./logo.png" alt="Niyam" width="36" height="36">' +
         '<div><div class="brand-name" style="font-size:16px">Niyam</div><div class="brand-tag" style="font-size:9.5px">AI Governance</div></div>' +
       '</div>' +
       '<nav class="nav">';

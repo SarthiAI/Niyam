@@ -30,6 +30,7 @@ use crate::audit::AuditPlane;
 use crate::config::{ControlPlaneClientConfig, NiyamConfig, SafetyMode};
 use crate::enroll::{apply_marg_config, open_marg_store, sync_keys, ControlPlaneClient};
 use marg_storage::Storage;
+use crate::metrics::Metrics;
 use crate::safety::SafetyPlane;
 
 /// The largest request body the capability middleware will buffer to bind a proof
@@ -67,6 +68,8 @@ struct CapabilityState {
     pop_policy: Arc<PopPolicy>,
     /// The issuer bundle, kept so the guard can be rebuilt on refresh.
     issuer_bundle: PublicKeyBundle,
+    /// Governance metrics (capability accept/reject counts, P20 ADR-027).
+    metrics: Metrics,
 }
 
 /// Enforce a presented Mudra capability token on a gateway request (P11, ADR-018).
@@ -80,10 +83,15 @@ async fn capability_mw(State(state): State<CapabilityState>, req: Request, next:
         Some(c) => c,
         None => return next.run(req).await, // no capability token: nothing to enforce here
     };
+    let reject = |reason: &str, code: &str, msg: &str| -> Response {
+        state.metrics.capability_rejected_total.with_label_values(&[reason]).inc();
+        deny(code, msg)
+    };
     let pop_json = match header(&req, "x-niyam-pop") {
         Some(p) => p,
         None => {
-            return deny(
+            return reject(
+                "pop_required",
                 "capability_pop_required",
                 "a capability token requires an X-Niyam-PoP proof-of-possession header",
             )
@@ -91,11 +99,11 @@ async fn capability_mw(State(state): State<CapabilityState>, req: Request, next:
     };
     let token = match CapabilityToken::from_json(&cap_json) {
         Ok(t) => t,
-        Err(e) => return deny("capability_token_invalid", &e.to_string()),
+        Err(e) => return reject("token_invalid", "capability_token_invalid", &e.to_string()),
     };
     let pop = match ProofOfPossession::from_json(&pop_json) {
         Ok(p) => p,
-        Err(e) => return deny("capability_pop_invalid", &e.to_string()),
+        Err(e) => return reject("pop_invalid", "capability_pop_invalid", &e.to_string()),
     };
 
     let method = req.method().as_str().to_string();
@@ -103,7 +111,7 @@ async fn capability_mw(State(state): State<CapabilityState>, req: Request, next:
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MAX_CAP_BODY).await {
         Ok(b) => b,
-        Err(_) => return deny("capability_body", "request body too large or unreadable"),
+        Err(_) => return reject("body", "capability_body", "request body too large or unreadable"),
     };
 
     let action = chat_action(&bytes);
@@ -116,11 +124,12 @@ async fn capability_mw(State(state): State<CapabilityState>, req: Request, next:
     };
     match decision {
         Ok(d) if d.allowed => {
+            state.metrics.capability_accepted_total.inc();
             let req = Request::from_parts(parts, Body::from(bytes));
             next.run(req).await
         }
-        Ok(d) => deny("capability_denied", &d.reason),
-        Err(e) => deny("capability_error", &e.to_string()),
+        Ok(d) => reject("denied", "capability_denied", &d.reason),
+        Err(e) => reject("error", "capability_error", &e.to_string()),
     }
 }
 
@@ -141,6 +150,17 @@ fn header(req: &Request, name: &str) -> Option<String> {
     req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
+/// Count every governed request at the gateway edge by response status code, so an
+/// operator sees rps (the rate) and the 503-shed count (overload) (P20, ADR-027).
+async fn metrics_mw(State(metrics): State<Metrics>, req: Request, next: Next) -> Response {
+    let resp = next.run(req).await;
+    metrics
+        .gateway_requests_total
+        .with_label_values(&[resp.status().as_str()])
+        .inc();
+    resp
+}
+
 fn deny(code: &str, message: &str) -> Response {
     let body = serde_json::json!({
         "error": { "type": code, "message": format!("blocked by niyam capability gate: {message}") }
@@ -157,6 +177,18 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
         .context("data-plane mode requires a [gateway] section")?;
     if !gateway_cfg.enabled {
         anyhow::bail!("gateway plane is required (gateway.enabled = false is unsupported)");
+    }
+
+    // 0. Metrics (always instrumented; the endpoint is opt-in, on its own bind, ADR-027).
+    let metrics = Metrics::new();
+    if cfg.metrics.enabled {
+        let bind = cfg.metrics.bind.clone();
+        let m = metrics.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::metrics::serve(bind, m).await {
+                tracing::error!(error = %e, "metrics endpoint stopped");
+            }
+        });
     }
 
     // 1. The one shared bounded-memory audit chain (persistent signing key when
@@ -199,8 +231,9 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
                 cfg.safety.injection_threshold,
                 cfg.safety.redact_pii,
                 cfg.safety.fail_closed,
+                metrics.clone(),
             )),
-            Some(plane.post_hook(cfg.safety.fail_closed)),
+            Some(plane.post_hook(cfg.safety.fail_closed, metrics.clone())),
         )
     } else {
         tracing::warn!("safety plane disabled (no Drishti backend configured)");
@@ -299,6 +332,7 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
                 replay: Arc::new(InMemoryReplayCache::default()),
                 pop_policy: Arc::new(PopPolicy::default()),
                 issuer_bundle,
+                metrics: metrics.clone(),
             })
         } else {
             tracing::warn!(
@@ -362,6 +396,8 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
             tracing::info!(prefix, "mounted Marg admin router");
         }
     }
+    // Count every governed request by status code (rps + 503 shed) at the outer edge.
+    let app = app.layer(axum::middleware::from_fn_with_state(metrics.clone(), metrics_mw));
 
     // 6. Sync task (if enrolled): refresh central policy + revocations on change,
     //    rebuild the capability guard, push audit. The push cursor (shared with the
@@ -383,6 +419,7 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
             let mut last_revoked = e.last_revoked.clone();
             let marg_config_write_path = e.cp.marg_config_write_path.clone();
             let mut last_marg_version = e.marg_config_version.clone();
+            let metrics = metrics.clone();
             Some(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval));
                 loop {
@@ -491,7 +528,7 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
                         }
                         Err(e) => tracing::warn!(error = %e, "key refresh pull failed"),
                     }
-                    if let Err(e) = push_once(&client, &audit, &cursor).await {
+                    if let Err(e) = push_once(&client, &audit, &cursor, &metrics).await {
                         tracing::warn!(error = %e, "audit push failed");
                     }
                 }
@@ -515,7 +552,7 @@ pub async fn run(cfg: NiyamConfig) -> anyhow::Result<()> {
         h.abort();
     }
     if let Some(e) = &enrolled {
-        if let Err(err) = push_once(&e.client, &audit, &push_cursor).await {
+        if let Err(err) = push_once(&e.client, &audit, &push_cursor, &metrics).await {
             tracing::warn!(error = %err, "final audit push failed");
         } else {
             tracing::info!("final audit pushed to control plane");
@@ -552,6 +589,20 @@ const AUDIT_PUSH_MAX_CHUNKS_PER_CALL: usize = 64;
 /// chunk cap is hit (the next interval continues), so a huge backlog never becomes one
 /// oversized request.
 async fn push_once(
+    client: &ControlPlaneClient,
+    audit: &AuditPlane,
+    cursor: &AtomicU64,
+    metrics: &Metrics,
+) -> anyhow::Result<()> {
+    metrics.audit_push_total.inc();
+    let r = push_drain(client, audit, cursor).await;
+    if r.is_err() {
+        metrics.audit_push_errors_total.inc();
+    }
+    r
+}
+
+async fn push_drain(
     client: &ControlPlaneClient,
     audit: &AuditPlane,
     cursor: &AtomicU64,

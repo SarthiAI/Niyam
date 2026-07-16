@@ -22,4 +22,4 @@ config supplies the specifics (binds, tokens, paths, enrollment). Change every
 - `drishti.toml` - the safety config (PII via regex; add `[prompt]`/`[output]` for the ONNX classifiers - see `deploy/README.md`).
 
 The `gate` profile is not here: it is the embedded `niyam-sdk`. Install it into your
-app (`pip install niyam` / `@niyam/sdk`), enroll, and wrap tool dispatch.
+app (`pip install niyam-sdk` / `niyam-sdk`), enroll, and wrap tool dispatch.

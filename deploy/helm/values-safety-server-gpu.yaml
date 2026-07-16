@@ -1,0 +1,56 @@
+# Helm values for the GPU safety-server (P22, ADR-029). One box that runs the Drishti
+# models on an NVIDIA GPU; a fleet of CPU gateways offload safety to it (each gateway
+# sets [safety] mode = "remote", service_url pointing at this Service on :8443).
+#
+#   helm install niyam-safety ./deploy/helm -f deploy/helm/values-safety-server-gpu.yaml \
+#     --set image.repository=<your-registry>/niyam --set image.tag=0.1.0-gpu
+#
+# Build + push the GPU image first with scripts/build-gpu-image.sh.
+profile: safety-server
+
+image:
+  # The GPU image built from deploy/Dockerfile.gpu (push it to your own registry).
+  repository: niyam
+  tag: "0.1.0-gpu"
+  pullPolicy: IfNotPresent
+
+# Use the baked GPU safety-server config (execution_provider = "cuda").
+configPathOverride: /etc/niyam/profiles/safety-server-gpu.toml
+
+# The bearer token gateways present, and (optionally) the model cache location.
+env:
+  DRISHTI_TOKEN: ""   # set via a Secret in real use
+
+# Request a GPU. Requires the NVIDIA device plugin on the cluster.
+resources:
+  limits:
+    nvidia.com/gpu: 1
+  requests:
+    cpu: "2"
+    memory: 4Gi
+
+# The model cache (~1.4 GB for the two default models) lives on the state volume.
+persistence:
+  enabled: true
+  size: 8Gi
+
+# Schedule onto GPU nodes. Adjust the label/taint to your cluster's GPU pool.
+nodeSelector:
+  nvidia.com/gpu.present: "true"
+tolerations:
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+
+# Metrics still apply (P20): the safety-server exposes /metrics like any node.
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: false
+
+# The model load can take ~2 minutes on first boot; keep the generous startup window.
+probes:
+  enabled: true
+  startup:
+    periodSeconds: 5
+    failureThreshold: 60

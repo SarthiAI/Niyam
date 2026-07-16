@@ -25,6 +25,15 @@ table. Postgres is configured ONCE in the shared `[postgres]` block and used by 
 component that needs it (the control store, the node's Marg store): one Niyam, one
 Postgres.
 
+The aggregated audit is NOT held in memory. Each node record in RAM carries only its
+audit METADATA (entry count, last hash, verified flags); the audit chain itself lives
+only in the append-only table and is served from there on demand, paged per node, when
+the console or an export reads it (ADR-026). So control-plane resident memory is bounded
+by the node count, not by total audit volume, however large the fleet's history grows.
+The per-record post-quantum re-verification a node's push triggers runs on a blocking
+worker pool, so many nodes' pushes verify in parallel rather than serializing on the
+request loop.
+
 ### Data plane
 
 A data-plane node runs as `niyam run --profile gateway|safety|full`. It composes
@@ -53,7 +62,7 @@ policy, and pushes its signed audit chain to the control plane.
 ## The unified SDK
 
 The SDK is the only non-binary consumption path. A team that embeds the gate in its
-own agent code installs one native module (`pip install niyam` or `@niyam/sdk`),
+own agent code installs one native module (`pip install niyam-sdk` or `niyam-sdk`),
 enrolls to the control plane exactly like a node, and wraps its tool-dispatch layer
 once with `GovernedGate.dispatch`. Enforcement is deterministic and in-process: the
 SDK builds a real Mudra dispatch guard from the centrally pulled policy, the issuer

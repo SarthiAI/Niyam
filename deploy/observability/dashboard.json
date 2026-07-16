@@ -1,0 +1,122 @@
+{
+  "title": "Niyam - Governance & Operations",
+  "uid": "niyam-governance",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "tags": ["niyam", "governance"],
+  "time": { "from": "now-6h", "to": "now" },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "Prometheus", "value": "Prometheus" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Center-verify FAILURES (5m)",
+      "description": "Pushed audit segments that failed independent verification. Should be zero.",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "fieldConfig": { "defaults": { "thresholds": { "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } } },
+      "targets": [ { "expr": "increase(niyam_center_verify_failed_total[5m])", "refId": "A" } ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Safety fail-closed (5m)",
+      "description": "Requests blocked because a safety backend was unavailable.",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "fieldConfig": { "defaults": { "thresholds": { "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } } },
+      "targets": [ { "expr": "increase(niyam_safety_fail_closed_total[5m])", "refId": "A" } ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Store write errors (5m)",
+      "description": "Control-store write failures. Should be zero.",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "fieldConfig": { "defaults": { "thresholds": { "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } } },
+      "targets": [ { "expr": "increase(niyam_store_write_errors_total[5m])", "refId": "A" } ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Registered nodes",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [ { "expr": "niyam_nodes_total", "refId": "A" } ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Node last-seen age (s)",
+      "description": "Seconds since each node last pushed audit. A rising line is a node going dark.",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [ { "expr": "time() - niyam_node_last_seen_timestamp_seconds", "legendFormat": "{{name}}", "refId": "A" } ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Audit records ingested (rate)",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "rate(niyam_audit_records_ingested_total[5m])", "legendFormat": "ingested/s", "refId": "A" },
+        { "expr": "rate(niyam_center_verify_pass_total[5m])", "legendFormat": "verified segments/s", "refId": "B" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Gateway requests by status",
+      "description": "rps by HTTP code; a rising 503 line is overload shedding.",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [ { "expr": "sum by (code) (rate(niyam_gateway_requests_total[5m]))", "legendFormat": "{{code}}", "refId": "A" } ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Safety decisions by stage",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "sum by (stage) (rate(niyam_safety_allowed_total[5m]))", "legendFormat": "allow {{stage}}", "refId": "A" },
+        { "expr": "sum by (stage) (rate(niyam_safety_blocked_total[5m]))", "legendFormat": "block {{stage}}", "refId": "B" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Capability decisions",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "targets": [
+        { "expr": "rate(niyam_capability_accepted_total[5m])", "legendFormat": "accepted/s", "refId": "A" },
+        { "expr": "sum by (reason) (rate(niyam_capability_rejected_total[5m]))", "legendFormat": "reject {{reason}}", "refId": "B" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Enroll & policy-pull rate",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "targets": [
+        { "expr": "rate(niyam_enroll_total[5m])", "legendFormat": "enrolls/s", "refId": "A" },
+        { "expr": "rate(niyam_policy_pulls_total[5m])", "legendFormat": "policy pulls/s", "refId": "B" }
+      ]
+    }
+  ]
+}

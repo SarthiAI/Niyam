@@ -55,6 +55,24 @@ sha256_linux_x64 = "3a211fbea252c1e66290658f1b735b772056149f28321e71c308942cdb54
 sha256_linux_aarch64 = "866109a9248d057671a039b9d725be4bd86888e3754140e6701ec621be9d4d7e"
 sha256_osx_arm64 = "93787795f47e1eee369182e43ed51b9e5da0878ab0346aecf4258979b8bba989"
 
+# The GPU (CUDA) ONNX runtime for the `safety-server` GPU image (P22, ADR-029).
+# Same onnxruntime 1.24.4 as the CPU pin above (coherent), but the CUDA build:
+# it carries libonnxruntime.so PLUS the CUDA execution-provider plugins
+# (libonnxruntime_providers_cuda.so / _shared.so / _tensorrt.so). Linux x64 only
+# (CUDA is x86). Runs with the `gpu` cargo feature + `execution_provider = "cuda"`
+# in the Drishti config, on the CUDA 12 / cuDNN 9 base below (validated on an A40,
+# CUDA 12.4, in P17). Fetched + sha256-verified by deploy/Dockerfile.gpu and
+# scripts/build-gpu-image.sh; the image build needs no GPU (ort is load-dynamic),
+# only the RUN does.
+[external.onnx_runtime_gpu]
+version = "1.24.4"
+source = "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4"
+asset = "onnxruntime-linux-x64-gpu-1.24.4.tgz"
+sha256_linux_x64_gpu = "c5f804ff5d239b436fa59e9f2fb288a39f7eb9552f6a636c8b71e792e91a8808"
+cuda = "12"            # built against CUDA 12; validated on CUDA 12.4 (P17)
+cudnn = "9"
+base_image = "nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04"
+
 # Default content-safety classifier models (P10, ADR-017). Pinned BY REFERENCE
 # (repo URL + sha256), never vendored: the operator's deployment fetches these
 # (present-or-fetch, sha256-enforced) or points the Drishti config at a private

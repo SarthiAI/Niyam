@@ -101,6 +101,8 @@ button, input, select, textarea { font-family: inherit; }
 .signin-card-wrap { position: relative; width: 428px; max-width: 94vw; animation: fadeUp .5s ease both; }
 .brand { display: flex; align-items: center; gap: 12px; }
 .brand-mark { width: 44px; height: 44px; border-radius: 12px; background: linear-gradient(140deg,#FFB25C,#F5820F); display: flex; align-items: center; justify-content: center; box-shadow: 0 6px 16px rgba(245,130,15,.34); flex: none; }
+.brand-logo { width: 44px; height: 44px; flex: none; object-fit: contain; filter: drop-shadow(0 5px 12px rgba(245,130,15,.30)); }
+.sidebar-logo { width: 36px; height: 36px; flex: none; object-fit: contain; filter: drop-shadow(0 3px 8px rgba(245,130,15,.26)); }
 .brand-name { font-size: 21px; font-weight: 600; letter-spacing: -.015em; line-height: 1; }
 .brand-tag { font-size: 10.5px; font-weight: 600; letter-spacing: .15em; color: var(--accent); text-transform: uppercase; margin-top: 4px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow-sm); }

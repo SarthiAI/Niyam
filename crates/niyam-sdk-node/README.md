@@ -1,4 +1,4 @@
-# @niyam/sdk (Node.js SDK)
+# niyam-sdk (Node.js SDK)
 
 The unified Niyam SDK for Node.js. Embed the centrally-governed AI action gate in
 your own agent code: enroll once, then wrap `dispatch` around your tool-dispatch
@@ -6,7 +6,7 @@ layer. Enforcement is deterministic and in-process (no per-call network hop);
 policy is pulled from the control plane and can never be overridden locally.
 
 ```js
-const { GovernedGate, Gateway, inspectToken } = require('@niyam/sdk')
+const { GovernedGate, Gateway, inspectToken } = require('niyam-sdk')
 
 // Enroll to the control plane (like a data-plane node): pulls the compiled policy,
 // the capability-token issuer, and the revocation set, and builds an in-process

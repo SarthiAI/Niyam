@@ -1,0 +1,80 @@
+# Niyam governance alerting rules (P20, ADR-027).
+#
+# Load into Prometheus (rule_files:) or a PrometheusRule CR. These alert on the
+# GOVERNANCE-critical conditions, not just infrastructure: an audit chain failing
+# independent verification, a node going dark, safety failing closed, the store
+# erroring, and an unusual rate of capability rejections. Tune thresholds to your
+# estate. Every metric is exposed on the Niyam /metrics endpoint (default :9091).
+groups:
+  - name: niyam-governance
+    rules:
+      # ── headline 1: a pushed audit chain FAILED independent center-verification.
+      # This means possible tampering or a broken/compromised node. Any occurrence
+      # is worth a page.
+      - alert: NiyamAuditCenterVerifyFailed
+        expr: increase(niyam_center_verify_failed_total[5m]) > 0
+        for: 0m
+        labels: { severity: critical, area: governance }
+        annotations:
+          summary: "A node's audit chain failed independent center-verification"
+          description: >
+            The control plane re-verified a pushed audit segment against the node's
+            pinned key and it did NOT pass ({{ $value }} in the last 5m). Investigate
+            the node immediately: tamper, corruption, or key mismatch. The chain for
+            that node is marked not-verified in the console.
+
+      # ── headline 2: a node has gone dark (stopped pushing audit). Alert when the
+      # last push is older than the threshold. 600s suits a 30-60s push interval;
+      # lower it for tighter intervals.
+      - alert: NiyamNodeDark
+        expr: time() - niyam_node_last_seen_timestamp_seconds > 600
+        for: 2m
+        labels: { severity: warning, area: governance }
+        annotations:
+          summary: "Node {{ $labels.name }} has stopped reporting"
+          description: >
+            Node {{ $labels.name }} ({{ $labels.node_id }}) last pushed audit
+            {{ $value | humanizeDuration }} ago. It may be down, partitioned, or no
+            longer enforcing. Governed traffic through it is no longer being centrally
+            recorded.
+
+      # ── headline 3: safety is failing closed. A safety backend is unavailable and
+      # calls are being BLOCKED (fail_closed). Governance is intact (nothing ungoverned
+      # passes) but the AI path is degraded - fix the safety backend.
+      - alert: NiyamSafetyFailingClosed
+        expr: increase(niyam_safety_fail_closed_total[5m]) > 0
+        for: 0m
+        labels: { severity: critical, area: safety }
+        annotations:
+          summary: "Safety is failing closed (backend unavailable, calls blocked)"
+          description: >
+            {{ $value }} request(s) in the last 5m were blocked because the safety
+            backend was unavailable and fail_closed is set. Restore the safety
+            service (embedded models or the remote safety-server); traffic is being
+            rejected until it recovers.
+
+      # ── headline 4: the control store is erroring on writes (disk full, Postgres
+      # down). The trust root cannot persist - enroll/audit/mint may be failing.
+      - alert: NiyamStoreWriteErrors
+        expr: increase(niyam_store_write_errors_total[5m]) > 0
+        for: 0m
+        labels: { severity: critical, area: store }
+        annotations:
+          summary: "Control-store writes are failing"
+          description: >
+            {{ $value }} control-store write error(s) in the last 5m. The trust root
+            cannot durably record state (enrollments, audit, keys). Check disk space
+            (SQLite) or the shared Postgres.
+
+      # ── supporting: an unusual rate of capability-token rejections (attack or a
+      # broken client/misconfig). Tune the rate to your normal traffic.
+      - alert: NiyamCapabilityRejectionsHigh
+        expr: sum(rate(niyam_capability_rejected_total[5m])) > 1
+        for: 10m
+        labels: { severity: warning, area: access }
+        annotations:
+          summary: "Elevated capability-token rejections"
+          description: >
+            Capability rejections are averaging {{ $value | printf "%.2f" }}/s over
+            5m (sustained 10m). Could be an attack, an expired/revoked token in wide
+            use, or a client misconfiguration. Break down by the `reason` label.
